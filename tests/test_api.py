@@ -122,7 +122,8 @@ async def test_csv_parses_rows_bom_and_blanks(client, pool):
 
 async def test_csv_rejects_unsupported_action_and_bad_encoding(client):
     r = await client.post(
-        "/bulk-actions/csv", data={"accountId": "acc_api"},
+        "/bulk-actions/csv",
+        data={"accountId": "acc_api"},
         files={"file": ("u.csv", b"id,name\n1,\xff\xfe\n", "text/csv")},
     )
     assert r.status_code == 422 and "could not parse" in r.text

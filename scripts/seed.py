@@ -19,16 +19,41 @@ import asyncpg
 from app.config import get_settings
 from app.db import create_pool, run_migrations
 
-FIRST = ["Asha", "Ravi", "Meera", "Kabir", "Isha", "Arjun", "Nisha", "Vikram", "Tara", "Dev",
-         "Anya", "Rohan", "Sara", "Neel", "Priya", "Aman", "Zoya", "Ishan", "Leela", "Omar"]
+FIRST = [
+    "Asha",
+    "Ravi",
+    "Meera",
+    "Kabir",
+    "Isha",
+    "Arjun",
+    "Nisha",
+    "Vikram",
+    "Tara",
+    "Dev",
+    "Anya",
+    "Rohan",
+    "Sara",
+    "Neel",
+    "Priya",
+    "Aman",
+    "Zoya",
+    "Ishan",
+    "Leela",
+    "Omar",
+]
 LAST = ["Shah", "Patel", "Mehta", "Rao", "Iyer", "Khan", "Desai", "Nair", "Joshi", "Gupta"]
 STATUSES = ["active", "inactive", "lead", "customer"]
 
 
 def make_contact(account: str, n: int, rng: random.Random) -> tuple:
     first, last = rng.choice(FIRST), rng.choice(LAST)
-    return (account, f"{first} {last}", f"{first.lower()}.{last.lower()}.{n}@example.com",
-            rng.randint(18, 75), rng.choice(STATUSES))
+    return (
+        account,
+        f"{first} {last}",
+        f"{first.lower()}.{last.lower()}.{n}@example.com",
+        rng.randint(18, 75),
+        rng.choice(STATUSES),
+    )
 
 
 async def seed_db(count: int, accounts: list[str], reset: bool) -> None:
@@ -43,8 +68,9 @@ async def seed_db(count: int, accounts: list[str], reset: bool) -> None:
         chunk = 50_000
         for account in accounts:
             for off in range(0, per_account, chunk):
-                rows = [make_contact(account, start + off + i, rng)
-                        for i in range(min(chunk, per_account - off))]
+                rows = [
+                    make_contact(account, start + off + i, rng) for i in range(min(chunk, per_account - off))
+                ]
                 await conn.copy_records_to_table(
                     "contacts", records=rows, columns=["account_id", "name", "email", "age", "status"]
                 )
@@ -70,11 +96,11 @@ async def write_csv(path: Path, count: int, account: str) -> None:
         for i, r in enumerate(rows):
             w.writerow([r["id"], f"Updated Contact {r['id']}", rng.choice(STATUSES), rng.randint(20, 70), ""])
         # Deliberately bad rows so the logs have failures to show:
-        w.writerow(["999999999", "Ghost", "active", "30", ""])                # not found
-        w.writerow([rows[0]["id"], "", "not-a-status", "", ""])              # invalid status
-        w.writerow([rows[1]["id"], "", "", "", rows[2]["email"]])            # duplicate email
-        w.writerow(["abc", "Bad Id", "active", "", ""])                      # invalid id
-        w.writerow([rows[3]["id"], "", "", "", ""])                          # nothing to update
+        w.writerow(["999999999", "Ghost", "active", "30", ""])  # not found
+        w.writerow([rows[0]["id"], "", "not-a-status", "", ""])  # invalid status
+        w.writerow([rows[1]["id"], "", "", "", rows[2]["email"]])  # duplicate email
+        w.writerow(["abc", "Bad Id", "active", "", ""])  # invalid id
+        w.writerow([rows[3]["id"], "", "", "", ""])  # nothing to update
     print(f"wrote {len(rows) + 5} rows to {path}")
 
 

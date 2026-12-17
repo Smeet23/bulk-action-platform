@@ -92,9 +92,7 @@ class SlidingWindowRateLimiter:
         return wait + random.randint(0, self.settings.rate_limit_jitter_ms)
 
     async def usage(self, account_id: str) -> dict:
-        used = int(
-            await self._usage(keys=[self.key(account_id)], args=[self.settings.rate_limit_window_ms])
-        )
+        used = int(await self._usage(keys=[self.key(account_id)], args=[self.settings.rate_limit_window_ms]))
         limit = self.settings.rate_limit_for(account_id)
         return {
             "accountId": account_id,

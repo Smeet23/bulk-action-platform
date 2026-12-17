@@ -18,14 +18,19 @@ async def test_filter_update_snapshots_targets(pool, account, make_action):
     acc, ids = account
     # Updating the field we filter on: a live keyset scan would lose rows;
     # the snapshot must not.
-    aid = await make_action(acc, "filter", {"filter": {"status": "active"}},
-                            {"updates": {"status": "inactive"}})
+    aid = await make_action(
+        acc, "filter", {"filter": {"status": "active"}}, {"updates": {"status": "inactive"}}
+    )
     plan = await run_all(pool, aid)
     a = await action(pool, aid)
     assert plan.total == 5 and plan.batches == 2
     assert (a["status"], a["success_count"], a["failure_count"]) == ("completed", 5, 0)
-    assert await pool.fetchval(
-        "SELECT count(*) FROM contacts WHERE account_id = $1 AND status = 'inactive'", acc) == 5
+    assert (
+        await pool.fetchval(
+            "SELECT count(*) FROM contacts WHERE account_id = $1 AND status = 'inactive'", acc
+        )
+        == 5
+    )
 
 
 async def test_batch_rerun_is_noop(pool, account, make_action):
@@ -55,8 +60,12 @@ async def test_outcomes_not_found_other_account_and_unchanged(pool, account, mak
     aid = await make_action(acc, "ids", {"ids": targets + [ids[1]]}, {"updates": {"age": 77}})
     await run_all(pool, aid)
     a = await action(pool, aid)
-    logs = {r["entity_id"]: r for r in await pool.fetch(
-        "SELECT entity_id, status, reason FROM bulk_action_items WHERE action_id = $1", aid)}
+    logs = {
+        r["entity_id"]: r
+        for r in await pool.fetch(
+            "SELECT entity_id, status, reason FROM bulk_action_items WHERE action_id = $1", aid
+        )
+    }
     assert logs[ids[0]]["status"] == "success"
     assert logs[999_999_999]["reason"] == "entity not found in account"
     if other:
@@ -70,16 +79,17 @@ async def test_csv_rows_conflict_isolated_and_merged(pool, account, make_action)
     acc, ids = account
     taken = await pool.fetchval("SELECT email FROM contacts WHERE id = $1", ids[5])
     items = [
-        (ids[0], {"name": "Alice", "age": "33"}),       # string age coerced
-        (ids[1], {"email": taken}),                     # unique violation
-        (ids[2], {"status": "nope"}),                   # validation failure
-        (ids[0], {"status": "customer"}),               # same entity again, merged
+        (ids[0], {"name": "Alice", "age": "33"}),  # string age coerced
+        (ids[1], {"email": taken}),  # unique violation
+        (ids[2], {"status": "nope"}),  # validation failure
+        (ids[0], {"status": "customer"}),  # same entity again, merged
         (None, {"name": "No id"}),
     ]
     aid = await make_action(acc, "csv", {}, {}, batch_size=10, items=items)
     await run_all(pool, aid)
     rows = await pool.fetch(
-        "SELECT seq, status, reason FROM bulk_action_items WHERE action_id = $1 ORDER BY seq", aid)
+        "SELECT seq, status, reason FROM bulk_action_items WHERE action_id = $1 ORDER BY seq", aid
+    )
     assert [r["status"] for r in rows] == ["success", "failed", "failed", "success", "failed"]
     assert rows[1]["reason"].startswith("conflict")
     c = await pool.fetchrow("SELECT name, age, status FROM contacts WHERE id = $1", ids[0])

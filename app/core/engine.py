@@ -50,9 +50,7 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
     """Snapshot targets into items (once) and return how many batches to enqueue.
     Returns None if the action is already finished."""
     async with pool.acquire() as conn, conn.transaction():
-        action = await conn.fetchrow(
-            "SELECT * FROM bulk_actions WHERE id = $1 FOR UPDATE", action_id
-        )
+        action = await conn.fetchrow("SELECT * FROM bulk_actions WHERE id = $1 FOR UPDATE", action_id)
         if action is None or action["status"] in TERMINAL:
             return None
 
@@ -130,7 +128,9 @@ async def run_batch(
         pending = await conn.fetchval(
             "SELECT count(*) FROM bulk_action_items "
             "WHERE action_id = $1 AND seq >= $2 AND seq < $3 AND status IS NULL",
-            action_id, lo, hi,
+            action_id,
+            lo,
+            hi,
         )
         if pending == 0:
             return BatchResult()  # already done (retry / duplicate delivery)
@@ -149,16 +149,16 @@ async def run_batch(
                 "SELECT seq, entity_id, data FROM bulk_action_items "
                 "WHERE action_id = $1 AND seq >= $2 AND seq < $3 AND status IS NULL "
                 "ORDER BY seq FOR UPDATE SKIP LOCKED",
-                action_id, lo, hi,
+                action_id,
+                lo,
+                hi,
             )
             if not rows:
                 return BatchResult()
             items = [Item(r["seq"], r["entity_id"], r["data"]) for r in rows]
             outcomes = await handler.process_batch(conn, ctx, items)
             if len(outcomes) != len(items):
-                raise RuntimeError(
-                    f"{handler.type} returned {len(outcomes)} outcomes for {len(items)} items"
-                )
+                raise RuntimeError(f"{handler.type} returned {len(outcomes)} outcomes for {len(items)} items")
             snapshot = await _record_outcomes(conn, action_id, outcomes)
 
     if on_progress:
@@ -173,9 +173,7 @@ async def fail_batch(pool: asyncpg.Pool, action_id: str, batch_no: int, reason: 
         size = await conn.fetchval("SELECT batch_size FROM bulk_actions WHERE id = $1", action_id)
         if size is None:
             return
-        await _settle_remaining(
-            conn, action_id, batch_no * size, (batch_no + 1) * size, "failed", reason
-        )
+        await _settle_remaining(conn, action_id, batch_no * size, (batch_no + 1) * size, "failed", reason)
 
 
 async def _settle_remaining(
@@ -186,12 +184,16 @@ async def _settle_remaining(
             "SELECT seq FROM bulk_action_items "
             "WHERE action_id = $1 AND seq >= $2 AND seq < $3 AND status IS NULL "
             "FOR UPDATE SKIP LOCKED",
-            action_id, lo, hi,
+            action_id,
+            lo,
+            hi,
         )
         if not seqs:
             return None
         return await _record_outcomes(
-            conn, action_id, [Outcome(r["seq"], status, reason) for r in seqs]  # type: ignore[arg-type]
+            conn,
+            action_id,
+            [Outcome(r["seq"], status, reason) for r in seqs],  # type: ignore[arg-type]
         )
 
 
@@ -214,7 +216,10 @@ async def _record_outcomes(
         "UPDATE bulk_actions SET success_count = success_count + $2, "
         "failure_count = failure_count + $3, skipped_count = skipped_count + $4, updated_at = now() "
         "WHERE id = $1 RETURNING *",
-        action_id, n_ok, n_fail, n_skip,
+        action_id,
+        n_ok,
+        n_fail,
+        n_skip,
     )
     processed = row["success_count"] + row["failure_count"] + row["skipped_count"]
     if row["total"] is not None and processed >= row["total"] and row["status"] in ("running", "cancelled"):
@@ -222,7 +227,8 @@ async def _record_outcomes(
         done = await conn.fetchrow(
             "UPDATE bulk_actions SET status = $2, completed_at = now(), updated_at = now() "
             "WHERE id = $1 AND completed_at IS NULL RETURNING *",
-            action_id, final,
+            action_id,
+            final,
         )
         row = done or row
     return dict(row)

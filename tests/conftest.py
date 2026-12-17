@@ -99,7 +99,12 @@ def make_action(pool):
         await pool.execute(
             "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
             "payload, status, batch_size) VALUES ($1,$2,'contact','bulk_update',$3,$4,$5,'queued',$6)",
-            action_id, account_id, source, target, payload, batch_size,
+            action_id,
+            account_id,
+            source,
+            target,
+            payload,
+            batch_size,
         )
         if items:
             await pool.executemany(

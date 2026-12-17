@@ -24,7 +24,7 @@ async def test_ids_action_end_to_end_with_log_pagination(client, bulk_worker, ac
         "/bulk-actions",
         json={
             "accountId": acc,
-            "target": {"ids": ids + [987_654_321]},
+            "target": {"ids": [*ids, 987_654_321]},
             "payload": {"updates": {"status": "churned"}},
             "batchSize": 4,
         },
@@ -98,7 +98,7 @@ async def test_failing_batch_retries_then_marks_items_failed(client, bulk_worker
             "payload": {"updates": {"age": 71}},
         },
     )
-    stats = await wait_for_terminal(client, r.json()["id"], timeout=30)
+    stats = await wait_for_terminal(client, r.json()["id"], max_wait=30)
     assert len(attempts) == 3  # batch_attempts, with backoff between
     assert stats["status"] == "completed" and stats["failureCount"] == 2
     failed = await logs(client, r.json()["id"], status="failed")

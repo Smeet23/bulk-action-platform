@@ -10,7 +10,8 @@ from typing import Any
 import asyncpg
 
 from app.core.actions.base import BatchContext, BulkActionHandler, Item, Outcome
-from app.core.entities.base import EntityDefinition, InvalidRequest
+from app.core.entities.base import EntityDefinition, InvalidRequestError
+from app.db import DbConn
 
 
 class BulkUpdateHandler(BulkActionHandler):
@@ -20,23 +21,21 @@ class BulkUpdateHandler(BulkActionHandler):
     def validate_payload(self, entity: EntityDefinition, payload: dict[str, Any]) -> dict[str, Any]:
         updates = payload.get("updates")
         if not isinstance(updates, dict) or not updates:
-            raise InvalidRequest("payload.updates must be a non-empty object of field -> value")
+            raise InvalidRequestError("payload.updates must be a non-empty object of field -> value")
         return {"updates": entity.validate_updates(updates)}
 
     def validate_csv_columns(self, entity: EntityDefinition, columns: list[str]) -> None:
         if "id" not in columns:
-            raise InvalidRequest("CSV must have an 'id' column")
+            raise InvalidRequestError("CSV must have an 'id' column")
         unknown = [c for c in columns if c != "id" and c not in entity.updatable_fields]
         if unknown:
-            raise InvalidRequest(
+            raise InvalidRequestError(
                 f"unknown CSV columns {unknown}; updatable fields: {entity.updatable_fields}"
             )
         if len(columns) < 2:
-            raise InvalidRequest("CSV needs at least one field column besides 'id'")
+            raise InvalidRequestError("CSV needs at least one field column besides 'id'")
 
-    async def process_batch(
-        self, conn: asyncpg.Connection, ctx: BatchContext, items: list[Item]
-    ) -> list[Outcome]:
+    async def process_batch(self, conn: DbConn, ctx: BatchContext, items: list[Item]) -> list[Outcome]:
         entity = ctx.entity
         outcomes: dict[int, Outcome] = {}
         default_updates = ctx.payload.get("updates", {})
@@ -52,7 +51,7 @@ class BulkUpdateHandler(BulkActionHandler):
             else:
                 try:
                     updates = entity.validate_updates(it.data)
-                except InvalidRequest as e:
+                except InvalidRequestError as e:
                     outcomes[it.seq] = Outcome(it.seq, "failed", f"validation: {e}")
                     continue
                 if not updates:
@@ -68,7 +67,7 @@ class BulkUpdateHandler(BulkActionHandler):
         fields = sorted({f for rows in wanted.values() for _, u in rows for f in u})
         cols = ", ".join(fields)
         rows = await conn.fetch(
-            f"SELECT id, {cols} FROM {entity.table} "
+            f"SELECT id, {cols} FROM {entity.table} "  # noqa: S608 (identifiers from the entity registry, values bound)
             f"WHERE account_id = $1 AND id = ANY($2::bigint[]) FOR UPDATE",
             ctx.account_id,
             list(wanted),
@@ -120,9 +119,7 @@ class BulkUpdateHandler(BulkActionHandler):
 
         return [outcomes[it.seq] for it in items]
 
-    async def _apply(
-        self, conn: asyncpg.Connection, ctx: BatchContext, changes: dict[int, dict[str, Any]]
-    ) -> None:
+    async def _apply(self, conn: DbConn, ctx: BatchContext, changes: dict[int, dict[str, Any]]) -> None:
         entity = ctx.entity
         fields = sorted({f for diff in changes.values() for f in diff})
         # Each column is only overwritten when that row's JSON carries the key,
@@ -132,7 +129,7 @@ class BulkUpdateHandler(BulkActionHandler):
             for f in fields
         )
         await conn.execute(
-            f"UPDATE {entity.table} AS t SET {set_clauses}, updated_at = now() "
+            f"UPDATE {entity.table} AS t SET {set_clauses}, updated_at = now() "  # noqa: S608 (identifiers from the entity registry, values bound)
             f"FROM unnest($2::bigint[], $3::jsonb[]) AS v(id, d) "
             f"WHERE t.id = v.id AND t.account_id = $1",
             ctx.account_id,

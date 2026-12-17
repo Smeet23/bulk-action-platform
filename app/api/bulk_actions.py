@@ -12,10 +12,11 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.api.deps import decode_cursor, encode_cursor, get_pool, get_queues
 from app.config import get_settings
-from app.core.entities.base import InvalidRequest
+from app.core.entities.base import InvalidRequestError
 from app.core.progress import publish_snapshot
 from app.core.registry import ACTIONS, ENTITIES, get_action, get_entity
 from app.core.views import action_view, item_view, stats_view
+from app.db import require_row
 from app.queues import Queues
 
 router = APIRouter(prefix="/bulk-actions", tags=["bulk-actions"])
@@ -72,7 +73,7 @@ def _batch_size(requested: int | None, account_id: str) -> int:
 
 
 @router.get("/registry", summary="Registered bulk actions and entities")
-async def registry():
+async def registry() -> dict[str, Any]:
     return {
         "actions": [{"type": h.type, "supportsCsv": h.supports_csv} for h in ACTIONS.values()],
         "entities": [
@@ -90,10 +91,11 @@ async def registry():
 
 
 @router.post("", status_code=202, summary="Create a bulk action (target by ids or filter)")
-async def create_bulk_action(body: CreateBulkAction, pool: Pool, queues: Qs):
+async def create_bulk_action(body: CreateBulkAction, pool: Pool, queues: Qs) -> dict[str, Any]:
     entity = get_entity(body.entityType)
     handler = get_action(body.actionType)
     payload = handler.validate_payload(entity, body.payload)
+    target: dict[str, Any]
     if body.target.filter is not None:
         entity.build_filter(body.target.filter, first_param=1)  # validate early, fail fast
         source, target = "filter", {"filter": body.target.filter}
@@ -114,32 +116,32 @@ async def create_bulk_action(body: CreateBulkAction, pool: Pool, queues: Qs):
         _batch_size(body.batchSize, body.accountId),
     )
     await queues.enqueue_plan(str(action_id))
-    return action_view(dict(row))
+    return action_view(require_row(row))
 
 
 @router.post("/csv", status_code=202, summary="Create a bulk action from a CSV of per-row values")
 async def create_bulk_action_csv(
     pool: Pool,
     queues: Qs,
-    file: UploadFile = File(..., description="CSV with an 'id' column plus field columns"),
-    accountId: str = Form(..., min_length=1, max_length=100),
-    entityType: str = Form("contact"),
-    actionType: str = Form("bulk_update"),
-    batchSize: int | None = Form(None, ge=1),
-):
+    file: Annotated[UploadFile, File(description="CSV with an 'id' column plus field columns")],
+    accountId: Annotated[str, Form(min_length=1, max_length=100)],
+    entityType: Annotated[str, Form()] = "contact",
+    actionType: Annotated[str, Form()] = "bulk_update",
+    batchSize: Annotated[int | None, Form(ge=1)] = None,
+) -> dict[str, Any]:
     entity = get_entity(entityType)
     handler = get_action(actionType)
     if not handler.supports_csv:
-        raise InvalidRequest(f"action '{handler.type}' does not accept CSV input")
+        raise InvalidRequestError(f"action '{handler.type}' does not accept CSV input")
 
     text = io.TextIOWrapper(file.file, encoding="utf-8-sig", newline="")
     reader = csv.reader(text)
     try:
         header = await run_in_threadpool(next, reader, None)
     except (UnicodeDecodeError, csv.Error) as e:
-        raise InvalidRequest(f"could not parse CSV: {e}") from None
+        raise InvalidRequestError(f"could not parse CSV: {e}") from None
     if not header:
-        raise InvalidRequest("CSV is empty")
+        raise InvalidRequestError("CSV is empty")
     columns = [h.strip() for h in header]
     handler.validate_csv_columns(entity, columns)
     id_idx = columns.index("id")
@@ -183,13 +185,13 @@ async def create_bulk_action_csv(
                     datas,
                 )
         except (UnicodeDecodeError, csv.Error) as e:
-            raise InvalidRequest(f"could not parse CSV: {e}") from None
+            raise InvalidRequestError(f"could not parse CSV: {e}") from None
         if seq == 0:
-            raise InvalidRequest("CSV has a header but no rows")
+            raise InvalidRequestError("CSV has a header but no rows")
         row = await conn.fetchrow("SELECT * FROM bulk_actions WHERE id = $1", action_id)
 
     await queues.enqueue_plan(str(action_id))
-    return action_view(dict(row))
+    return action_view(require_row(row))
 
 
 # -------------------------------------------------------------------- read
@@ -202,8 +204,9 @@ async def list_bulk_actions(
     status: str | None = Query(None, description="comma separated, e.g. queued,running"),
     limit: int = Query(20, ge=1, le=100),
     cursor: str | None = None,
-):
-    clauses, params = [], []
+) -> dict[str, Any]:
+    clauses: list[str] = []
+    params: list[Any] = []
     if accountId:
         params.append(accountId)
         clauses.append(f"account_id = ${len(params)}")
@@ -211,7 +214,7 @@ async def list_bulk_actions(
         wanted = [s.strip() for s in status.split(",") if s.strip()]
         bad = set(wanted) - ACTION_STATUSES
         if bad:
-            raise InvalidRequest(f"unknown status {sorted(bad)}; use {sorted(ACTION_STATUSES)}")
+            raise InvalidRequestError(f"unknown status {sorted(bad)}; use {sorted(ACTION_STATUSES)}")
         params.append(wanted)
         clauses.append(f"status = ANY(${len(params)}::text[])")
     if cursor:
@@ -221,7 +224,8 @@ async def list_bulk_actions(
     params.append(limit + 1)
     where = " AND ".join(clauses) or "TRUE"
     rows = await pool.fetch(
-        f"SELECT * FROM bulk_actions WHERE {where} ORDER BY created_at DESC, id DESC LIMIT ${len(params)}",
+        f"SELECT * FROM bulk_actions WHERE {where} "  # noqa: S608 (fixed clauses, values bound)
+        f"ORDER BY created_at DESC, id DESC LIMIT ${len(params)}",
         *params,
     )
     page = rows[:limit]
@@ -241,12 +245,12 @@ async def _get_action_row(pool: asyncpg.Pool, action_id: uuid.UUID) -> dict[str,
 
 
 @router.get("/{action_id}", summary="Bulk action details")
-async def get_bulk_action(action_id: uuid.UUID, pool: Pool):
+async def get_bulk_action(action_id: uuid.UUID, pool: Pool) -> dict[str, Any]:
     return action_view(await _get_action_row(pool, action_id))
 
 
 @router.get("/{action_id}/stats", summary="Success / failure / skipped summary and progress")
-async def get_bulk_action_stats(action_id: uuid.UUID, pool: Pool):
+async def get_bulk_action_stats(action_id: uuid.UUID, pool: Pool) -> dict[str, Any]:
     return stats_view(await _get_action_row(pool, action_id))
 
 
@@ -258,7 +262,7 @@ async def get_bulk_action_logs(
     entityId: int | None = None,
     limit: int = Query(100, ge=1, le=1000),
     cursor: str | None = None,
-):
+) -> dict[str, Any]:
     await _get_action_row(pool, action_id)
     params: list[Any] = [action_id]
     clauses = ["action_id = $1", "status IS NOT NULL"]
@@ -266,7 +270,7 @@ async def get_bulk_action_logs(
         wanted = [s.strip() for s in status.split(",") if s.strip()]
         bad = set(wanted) - ITEM_STATUSES
         if bad:
-            raise InvalidRequest(f"unknown status {sorted(bad)}; use {sorted(ITEM_STATUSES)}")
+            raise InvalidRequestError(f"unknown status {sorted(bad)}; use {sorted(ITEM_STATUSES)}")
         params.append(wanted)
         clauses.append(f"status = ANY(${len(params)}::text[])")
     if entityId is not None:
@@ -277,7 +281,8 @@ async def get_bulk_action_logs(
         clauses.append(f"seq > ${len(params)}")
     params.append(limit + 1)
     rows = await pool.fetch(
-        f"SELECT * FROM bulk_action_items WHERE {' AND '.join(clauses)} ORDER BY seq LIMIT ${len(params)}",
+        f"SELECT * FROM bulk_action_items WHERE {' AND '.join(clauses)} "  # noqa: S608 (fixed clauses, values bound)
+        f"ORDER BY seq LIMIT ${len(params)}",
         *params,
     )
     page = rows[:limit]
@@ -289,7 +294,7 @@ async def get_bulk_action_logs(
 
 
 @router.post("/{action_id}/cancel", summary="Cancel a queued or running bulk action")
-async def cancel_bulk_action(action_id: uuid.UUID, pool: Pool, request: Request):
+async def cancel_bulk_action(action_id: uuid.UUID, pool: Pool, request: Request) -> dict[str, Any]:
     """Unprocessed entities are marked skipped ('action cancelled') as their
     batches come up; batches already in flight finish normally."""
     async with pool.acquire() as conn, conn.transaction():
@@ -301,9 +306,10 @@ async def cancel_bulk_action(action_id: uuid.UUID, pool: Pool, request: Request)
         # Not planned yet: nothing will ever settle, so close it out now.
         finished = "now()" if row["total"] is None else "NULL"
         row = await conn.fetchrow(
-            f"UPDATE bulk_actions SET status = 'cancelled', completed_at = {finished}, "
+            f"UPDATE bulk_actions SET status = 'cancelled', completed_at = {finished}, "  # noqa: S608 (constant)
             f"updated_at = now() WHERE id = $1 RETURNING *",
             action_id,
         )
-    await publish_snapshot(request.app.state.redis, dict(row))
-    return action_view(dict(row))
+    updated = require_row(row, "cancelled action")
+    await publish_snapshot(request.app.state.redis, updated)
+    return action_view(updated)

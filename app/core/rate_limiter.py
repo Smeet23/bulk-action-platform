@@ -89,7 +89,7 @@ class SlidingWindowRateLimiter:
         )
         if wait == 0:
             return 0
-        return wait + random.randint(0, self.settings.rate_limit_jitter_ms)
+        return wait + random.randint(0, self.settings.rate_limit_jitter_ms)  # noqa: S311 (jitter, not security)
 
     async def usage(self, account_id: str) -> dict:
         used = int(await self._usage(keys=[self.key(account_id)], args=[self.settings.rate_limit_window_ms]))

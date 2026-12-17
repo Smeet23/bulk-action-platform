@@ -4,6 +4,13 @@ How changes get into this repository. The short version: **every change goes
 through a pull request, every bug fix starts with a failing test, and `main`
 is always green.**
 
+## Setup
+
+```bash
+make install    # dependencies + this repo's git hooks
+make help       # every workflow command
+```
+
 ## Branches
 
 Branch from `main`, one concern per branch:
@@ -31,7 +38,8 @@ An empty filter compiled to WHERE TRUE, so a malformed request updated the
 whole account. Targeting everything now requires an explicit {"all": true}.
 ```
 
-Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `ci`, `chore`.
+Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `ci`, `chore`,
+`style`, `build`, `revert`. The `commit-msg` hook enforces the format.
 
 Keep commits small and self-contained: one concern each, so a reviewer can
 read the history as a sequence of decisions.
@@ -45,23 +53,31 @@ read the history as a sequence of decisions.
 This proves the test actually detects the problem, and leaves the reasoning
 visible in the history.
 
-## Before pushing
+## Checks
 
-```bash
-make check   # lint, format check, type check, full test suite
-```
+| Command        | What it runs                                                       |
+|----------------|--------------------------------------------------------------------|
+| `make check`   | lint, format check, mypy, tests, against your running services     |
+| `make ci`      | the full CI pipeline on throwaway Postgres/Redis, plus Docker build |
+| `make ci-signoff` | after pushing: posts a `local-ci` status on the PR's commit     |
 
-The test suite runs against real Postgres and Redis (`docker compose up -d
-postgres redis`). Do not mock the database or the queue for behaviour that
-depends on them: transactions, locking and job delivery are where the bugs are.
+The `pre-push` hook runs `make ci` for the commit being pushed (once per commit:
+a pass is remembered). GitHub Actions then runs the same checks independently
+on every pull request.
+
+Tests run against real Postgres and Redis. Do not mock the database or the
+queue for behaviour that depends on them: transactions, locking and job
+delivery are where the bugs are.
 
 ## Pull requests
 
 - Fill in the template: **Problem / Approach / Tests / Trade-offs**.
 - Record review findings, known limitations and follow-ups in the description.
-- CI must be green. `main` is protected: no direct pushes, no force pushes.
-- Merge with **rebase-merge** (never squash) so the test-then-fix commits
-  survive in `main`'s history.
+- Both checks must be green: GitHub Actions (`CI`) and the `local-ci` sign-off.
+- `main` only changes through merged pull requests. The `pre-push` hook refuses
+  pushes to `main`, and the repository allows **rebase-merge only** (squash and
+  merge commits are disabled) so the test-then-fix commits survive in `main`'s
+  history.
 
 ## Extending the platform
 

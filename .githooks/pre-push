@@ -1,0 +1,4 @@
+#!/bin/sh
+# Refuses pushes to main and runs the local CI for the commit being pushed.
+# Git passes the pushed refs on stdin; the script reads them.
+exec "$(git rev-parse --show-toplevel)/scripts/ci-local.sh" --hook

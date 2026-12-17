@@ -57,6 +57,8 @@ class BulkWorker:
             # moveToDelayed skips the attempt counter, so waiting is not a failure.
             await job.moveToDelayed(int(time.time() * 1000) + result.delay_ms, token)
             raise DelayedError()
+        if result.processed:
+            log.info("batch %s/%d: %d entities", action_id[:8], batch_no, result.processed)
         return {"processed": result.processed}
 
 

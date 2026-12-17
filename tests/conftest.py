@@ -11,6 +11,14 @@ import pytest_asyncio
 ADMIN_URL = os.environ.get("TEST_ADMIN_DATABASE_URL", "postgresql://bulk:bulk@localhost:5433/bulk")
 TEST_URL = ADMIN_URL.rsplit("/", 1)[0] + "/bulk_test"
 os.environ["DATABASE_URL"] = TEST_URL
+# Separate Redis DB so tests never feed jobs to the docker-compose workers.
+TEST_REDIS_URL = os.environ.get("TEST_REDIS_URL", "redis://localhost:6380/15")
+os.environ["REDIS_URL"] = TEST_REDIS_URL
+
+import asyncio  # noqa: E402
+
+import httpx  # noqa: E402
+import redis.asyncio as aioredis  # noqa: E402
 
 from app.db import create_pool, run_migrations  # noqa: E402  (after env is set)
 
@@ -21,10 +29,51 @@ async def pool():
     await admin.execute("DROP DATABASE IF EXISTS bulk_test WITH (FORCE)")
     await admin.execute("CREATE DATABASE bulk_test")
     await admin.close()
+    r = aioredis.from_url(TEST_REDIS_URL)
+    await r.flushdb()
+    await r.aclose()
     p = await create_pool()
     await run_migrations(p)
     yield p
     await p.close()
+
+
+@pytest_asyncio.fixture(scope="session")
+async def client(pool):
+    from app.main import app
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            yield c
+
+
+@pytest_asyncio.fixture(scope="session")
+async def bulk_worker(pool):
+    """A real BullMQ worker (plan + batch queues) running in-process."""
+    from bullmq import Worker
+
+    from app.queues import BATCH_QUEUE, PLAN_QUEUE, Queues
+    from app.worker import BulkWorker
+
+    queues = Queues()
+    bw = BulkWorker(pool, queues)
+    opts = {"connection": TEST_REDIS_URL, "concurrency": 4}
+    workers = [Worker(PLAN_QUEUE, bw.process_plan, opts), Worker(BATCH_QUEUE, bw.process_batch, opts)]
+    yield bw
+    await asyncio.gather(*(w.close() for w in workers))
+    await queues.close()
+
+
+async def wait_for_terminal(client, action_id, timeout=20.0):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        stats = (await client.get(f"/bulk-actions/{action_id}/stats")).json()
+        done = stats["status"] in ("completed", "failed", "cancelled") and stats["pending"] in (0, None)
+        if done or loop.time() > deadline:
+            return stats
+        await asyncio.sleep(0.1)
 
 
 @pytest_asyncio.fixture

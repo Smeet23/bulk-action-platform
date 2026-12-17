@@ -1,0 +1,29 @@
+#!/bin/sh
+# Enforce the commit subject format from CONTRIBUTING.md (Conventional Commits),
+# then run a machine-level commit-msg hook if one is configured:
+#   git config hooks.chainDir /path/to/other/hooks
+msg_file="$1"
+subject="$(grep -v '^#' "$msg_file" | sed -n '/./{p;q;}')"
+types='feat|fix|perf|refactor|test|docs|ci|chore|style|build|revert'
+
+case "$subject" in
+  "Merge "* | "Revert "* | "fixup! "* | "squash! "* | "amend! "*) ;;
+  *)
+    if ! printf '%s\n' "$subject" | grep -Eq "^($types)(\([a-z0-9._-]+\))?!?: [^ ]"; then
+      echo "commit-msg: subject must look like 'type: summary' or 'type(scope): summary'" >&2
+      echo "            types: $(echo "$types" | tr '|' ' ')" >&2
+      echo "            got:   $subject" >&2
+      exit 1
+    fi
+    if [ "${#subject}" -gt 72 ]; then
+      echo "commit-msg: keep the subject to 72 characters (it has ${#subject})." >&2
+      exit 1
+    fi
+    ;;
+esac
+
+chain="$(git config --get hooks.chainDir 2>/dev/null || true)"
+if [ -n "$chain" ] && [ -x "$chain/commit-msg" ]; then
+  exec "$chain/commit-msg" "$@"
+fi
+exit 0

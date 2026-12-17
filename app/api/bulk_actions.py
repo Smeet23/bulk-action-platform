@@ -6,13 +6,14 @@ from itertools import islice
 from typing import Annotated, Any
 
 import asyncpg
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, model_validator
 
 from app.api.deps import decode_cursor, encode_cursor, get_pool, get_queues
 from app.config import get_settings
 from app.core.entities.base import InvalidRequest
+from app.core.progress import publish_snapshot
 from app.core.registry import ACTIONS, ENTITIES, get_action, get_entity
 from app.core.views import action_view, item_view, stats_view
 from app.queues import Queues
@@ -58,9 +59,13 @@ class CreateBulkAction(BaseModel):
     batchSize: int | None = Field(default=None, ge=1)
 
 
-def _batch_size(requested: int | None) -> int:
+def _batch_size(requested: int | None, account_id: str) -> int:
     s = get_settings()
-    return min(requested or s.default_batch_size, s.max_batch_size)
+    size = min(requested or s.default_batch_size, s.max_batch_size)
+    if s.rate_limit_enabled:
+        # A batch bigger than the account's whole window could never be admitted.
+        size = min(size, s.rate_limit_for(account_id))
+    return size
 
 
 # ---------------------------------------------------------------- registry
@@ -100,7 +105,7 @@ async def create_bulk_action(body: CreateBulkAction, pool: Pool, queues: Qs):
         "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
         "payload, status, batch_size) VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8) RETURNING *",
         action_id, body.accountId, entity.name, handler.type, source, target, payload,
-        _batch_size(body.batchSize),
+        _batch_size(body.batchSize, body.accountId),
     )
     await queues.enqueue_plan(str(action_id))
     return action_view(dict(row))
@@ -143,7 +148,7 @@ async def create_bulk_action_csv(
             "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
             "payload, status, batch_size) VALUES ($1,$2,$3,$4,'csv',$5,'{}'::jsonb,'queued',$6)",
             action_id, accountId, entity.name, handler.type,
-            {"filename": file.filename, "columns": columns}, _batch_size(batchSize),
+            {"filename": file.filename, "columns": columns}, _batch_size(batchSize, accountId),
         )
         seq = 0
         try:
@@ -272,7 +277,7 @@ async def get_bulk_action_logs(
 
 
 @router.post("/{action_id}/cancel", summary="Cancel a queued or running bulk action")
-async def cancel_bulk_action(action_id: uuid.UUID, pool: Pool):
+async def cancel_bulk_action(action_id: uuid.UUID, pool: Pool, request: Request):
     """Unprocessed entities are marked skipped ('action cancelled') as their
     batches come up; batches already in flight finish normally."""
     async with pool.acquire() as conn, conn.transaction():
@@ -290,5 +295,6 @@ async def cancel_bulk_action(action_id: uuid.UUID, pool: Pool):
             f"updated_at = now() WHERE id = $1 RETURNING *",
             action_id,
         )
+    await publish_snapshot(request.app.state.redis, dict(row))
     return action_view(dict(row))
 

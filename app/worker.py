@@ -10,10 +10,12 @@ import signal
 import time
 
 import asyncpg
+import redis.asyncio as aioredis
 from bullmq import DelayedError, Job, Worker
 
 from app.config import get_settings
-from app.core import engine
+from app.core import engine, progress
+from app.core.rate_limiter import SlidingWindowRateLimiter
 from app.db import create_pool, run_migrations
 from app.queues import BATCH_QUEUE, PLAN_QUEUE, Queues
 
@@ -22,11 +24,21 @@ log = logging.getLogger("worker")
 
 
 class BulkWorker:
-    def __init__(self, pool: asyncpg.Pool, queues: Queues) -> None:
+    def __init__(self, pool: asyncpg.Pool, queues: Queues, redis: aioredis.Redis | None = None) -> None:
         self.pool = pool
         self.queues = queues
+        self.redis = redis
         self.rate_gate: engine.RateGate | None = None
         self.on_progress: engine.ProgressHook | None = None
+        if redis is not None:
+            self.on_progress = lambda snap: progress.publish_snapshot(redis, snap)
+
+    async def _publish_current(self, action_id: str) -> None:
+        if self.redis is None:
+            return
+        row = await self.pool.fetchrow("SELECT * FROM bulk_actions WHERE id = $1", action_id)
+        if row:
+            await progress.publish_snapshot(self.redis, dict(row))
 
     async def process_plan(self, job: Job, token: str):
         action_id = job.data["actionId"]
@@ -34,6 +46,7 @@ class BulkWorker:
         if plan is None:
             return {"skipped": True}
         await self.queues.enqueue_batches(action_id, plan.batches)
+        await self._publish_current(action_id)  # queued -> running (total now known)
         log.info("planned action %s: %d items in %d batches", action_id, plan.total, plan.batches)
         return {"total": plan.total, "batches": plan.batches}
 
@@ -56,6 +69,9 @@ class BulkWorker:
             # Over the account's rate limit: park the job until tokens refill.
             # moveToDelayed skips the attempt counter, so waiting is not a failure.
             await job.moveToDelayed(int(time.time() * 1000) + result.delay_ms, token)
+            if self.redis is not None:
+                await progress.publish(self.redis, action_id, "throttled",
+                                       {"batchNo": batch_no, "retryInMs": result.delay_ms})
             raise DelayedError()
         if result.processed:
             log.info("batch %s/%d: %d entities", action_id[:8], batch_no, result.processed)
@@ -81,12 +97,16 @@ async def main() -> None:
     pool = await create_pool()
     await run_migrations(pool)
     queues = Queues()
-    bw = BulkWorker(pool, queues)
+    redis = aioredis.from_url(s.redis_url, decode_responses=True)
+    bw = BulkWorker(pool, queues, redis)
+    if s.rate_limit_enabled:
+        bw.rate_gate = SlidingWindowRateLimiter(redis, s).acquire
     await reconcile(pool, queues)
 
     plan_worker = Worker(PLAN_QUEUE, bw.process_plan, {"connection": s.redis_url, "concurrency": s.planner_concurrency})
     batch_worker = Worker(BATCH_QUEUE, bw.process_batch, {"connection": s.redis_url, "concurrency": s.batch_concurrency})
-    log.info("worker started (batch concurrency=%d)", s.batch_concurrency)
+    log.info("worker started (batch concurrency=%d, rate limit %s)", s.batch_concurrency,
+             f"{s.rate_limit_per_minute}/window" if s.rate_limit_enabled else "off")
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -97,6 +117,7 @@ async def main() -> None:
     log.info("shutting down: finishing in-flight jobs")
     await asyncio.gather(plan_worker.close(), batch_worker.close())
     await queues.close()
+    await redis.aclose()
     await pool.close()
 
 

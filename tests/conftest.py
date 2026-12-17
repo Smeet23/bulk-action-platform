@@ -57,12 +57,14 @@ async def bulk_worker(pool):
     from app.worker import BulkWorker
 
     queues = Queues()
-    bw = BulkWorker(pool, queues)
+    redis = aioredis.from_url(TEST_REDIS_URL, decode_responses=True)
+    bw = BulkWorker(pool, queues, redis)
     opts = {"connection": TEST_REDIS_URL, "concurrency": 4}
     workers = [Worker(PLAN_QUEUE, bw.process_plan, opts), Worker(BATCH_QUEUE, bw.process_batch, opts)]
     yield bw
     await asyncio.gather(*(w.close() for w in workers))
     await queues.close()
+    await redis.aclose()
 
 
 async def wait_for_terminal(client, action_id, timeout=20.0):
@@ -107,3 +109,10 @@ def make_action(pool):
         return str(action_id)
 
     return _make
+
+
+@pytest_asyncio.fixture
+async def redis_client():
+    r = aioredis.from_url(TEST_REDIS_URL, decode_responses=True)
+    yield r
+    await r.aclose()

@@ -24,8 +24,12 @@ class Settings(BaseSettings):
     planner_concurrency: int = 2
     batch_attempts: int = 3
 
-    # Rate limiting: entities processed per account per minute
+    # Rate limiting: entities processed per account per rolling window
+    rate_limit_enabled: bool = True
     rate_limit_per_minute: int = 10_000
+    rate_limit_window_ms: int = 60_000
+    rate_limit_jitter_ms: int = 500
+    # JSON object, e.g. RATE_LIMIT_OVERRIDES='{"acc_big": 2000000}'
     rate_limit_overrides: dict[str, int] = {}
 
     @field_validator("rate_limit_overrides", mode="before")

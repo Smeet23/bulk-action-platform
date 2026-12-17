@@ -1,0 +1,32 @@
+"""Real-time progress over Redis pub/sub, consumed by the SSE endpoint.
+
+Messages are an envelope {"type": "progress" | "throttled", "data": {...}}.
+Pub/sub is fire-and-forget, so the SSE side treats it as a fast path and keeps
+Postgres as the source of truth (initial snapshot + periodic re-poll).
+"""
+
+import json
+from typing import Any
+
+import redis.asyncio as aioredis
+
+from app.core.views import stats_view
+from app.queues import PROGRESS_CHANNEL
+
+TERMINAL = ("completed", "failed", "cancelled")
+
+
+def channel(action_id: str) -> str:
+    return PROGRESS_CHANNEL.format(action_id=action_id)
+
+
+def is_finished(stats: dict[str, Any]) -> bool:
+    return stats["status"] in TERMINAL and stats["pending"] in (0, None)
+
+
+async def publish(redis: aioredis.Redis, action_id: str, type_: str, data: dict[str, Any]) -> None:
+    await redis.publish(channel(action_id), json.dumps({"type": type_, "data": data}))
+
+
+async def publish_snapshot(redis: aioredis.Redis, snapshot: dict[str, Any]) -> None:
+    await publish(redis, str(snapshot["id"]), "progress", stats_view(snapshot))

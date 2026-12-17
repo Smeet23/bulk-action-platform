@@ -123,7 +123,10 @@ async def create_bulk_action_csv(
 
     text = io.TextIOWrapper(file.file, encoding="utf-8-sig", newline="")
     reader = csv.reader(text)
-    header = await run_in_threadpool(next, reader, None)
+    try:
+        header = await run_in_threadpool(next, reader, None)
+    except (UnicodeDecodeError, csv.Error) as e:
+        raise InvalidRequest(f"could not parse CSV: {e}") from None
     if not header:
         raise InvalidRequest("CSV is empty")
     columns = [h.strip() for h in header]

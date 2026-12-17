@@ -53,7 +53,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S311"]   # asserts and non-crypto randomness are fine in tests
+"tests/**" = ["S101", "S311", "S603", "S607"]  # asserts, test randomness, running our own scripts
 "scripts/**" = ["S311"]         # seed data randomness is not security-sensitive
 
 [tool.mypy]

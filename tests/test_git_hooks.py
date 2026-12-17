@@ -54,8 +54,6 @@ def test_pre_push_refuses_main():
     zero = "0" * 40
     sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout
     refs = f"refs/heads/topic {sha.strip()} refs/heads/main {zero}\n"
-    result = subprocess.run(
-        [str(CI_LOCAL), "--hook"], cwd=ROOT, input=refs, capture_output=True, text=True
-    )
+    result = subprocess.run([str(CI_LOCAL), "--hook"], cwd=ROOT, input=refs, capture_output=True, text=True)
     assert result.returncode == 1
     assert "pushing to main is not allowed" in result.stderr

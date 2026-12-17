@@ -104,7 +104,13 @@ async def create_bulk_action(body: CreateBulkAction, pool: Pool, queues: Qs):
     row = await pool.fetchrow(
         "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
         "payload, status, batch_size) VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8) RETURNING *",
-        action_id, body.accountId, entity.name, handler.type, source, target, payload,
+        action_id,
+        body.accountId,
+        entity.name,
+        handler.type,
+        source,
+        target,
+        payload,
         _batch_size(body.batchSize, body.accountId),
     )
     await queues.enqueue_plan(str(action_id))
@@ -147,8 +153,12 @@ async def create_bulk_action_csv(
         await conn.execute(
             "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
             "payload, status, batch_size) VALUES ($1,$2,$3,$4,'csv',$5,'{}'::jsonb,'queued',$6)",
-            action_id, accountId, entity.name, handler.type,
-            {"filename": file.filename, "columns": columns}, _batch_size(batchSize, accountId),
+            action_id,
+            accountId,
+            entity.name,
+            handler.type,
+            {"filename": file.filename, "columns": columns},
+            _batch_size(batchSize, accountId),
         )
         seq = 0
         try:
@@ -167,7 +177,10 @@ async def create_bulk_action_csv(
                 await conn.execute(
                     "INSERT INTO bulk_action_items (action_id, seq, entity_id, data) "
                     "SELECT $1, s, e, d FROM unnest($2::int[], $3::bigint[], $4::jsonb[]) AS u(s, e, d)",
-                    action_id, seqs, ids, datas,
+                    action_id,
+                    seqs,
+                    ids,
+                    datas,
                 )
         except (UnicodeDecodeError, csv.Error) as e:
             raise InvalidRequest(f"could not parse CSV: {e}") from None
@@ -264,8 +277,7 @@ async def get_bulk_action_logs(
         clauses.append(f"seq > ${len(params)}")
     params.append(limit + 1)
     rows = await pool.fetch(
-        f"SELECT * FROM bulk_action_items WHERE {' AND '.join(clauses)} "
-        f"ORDER BY seq LIMIT ${len(params)}",
+        f"SELECT * FROM bulk_action_items WHERE {' AND '.join(clauses)} ORDER BY seq LIMIT ${len(params)}",
         *params,
     )
     page = rows[:limit]
@@ -281,9 +293,7 @@ async def cancel_bulk_action(action_id: uuid.UUID, pool: Pool, request: Request)
     """Unprocessed entities are marked skipped ('action cancelled') as their
     batches come up; batches already in flight finish normally."""
     async with pool.acquire() as conn, conn.transaction():
-        row = await conn.fetchrow(
-            "SELECT * FROM bulk_actions WHERE id = $1 FOR UPDATE", action_id
-        )
+        row = await conn.fetchrow("SELECT * FROM bulk_actions WHERE id = $1 FOR UPDATE", action_id)
         if row is None:
             raise HTTPException(status_code=404, detail="bulk action not found")
         if row["status"] not in ("queued", "running"):
@@ -297,4 +307,3 @@ async def cancel_bulk_action(action_id: uuid.UUID, pool: Pool, request: Request)
         )
     await publish_snapshot(request.app.state.redis, dict(row))
     return action_view(dict(row))
-

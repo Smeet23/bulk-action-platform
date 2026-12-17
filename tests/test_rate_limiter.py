@@ -8,7 +8,9 @@ from tests.conftest import wait_for_terminal
 
 
 def limiter(redis, **kw):
-    s = Settings(**{"rate_limit_per_minute": 100, "rate_limit_window_ms": 400, "rate_limit_jitter_ms": 0, **kw})
+    s = Settings(
+        **{"rate_limit_per_minute": 100, "rate_limit_window_ms": 400, "rate_limit_jitter_ms": 0, **kw}
+    )
     return SlidingWindowRateLimiter(redis, s)
 
 
@@ -84,10 +86,15 @@ async def test_batch_size_clamped_to_account_limit(client, monkeypatch):
     from app.config import get_settings
 
     monkeypatch.setitem(get_settings().rate_limit_overrides, "acc_tiny", 20)
-    r = await client.post("/bulk-actions", json={
-        "accountId": "acc_tiny", "target": {"ids": [1]}, "payload": {"updates": {"age": 1}},
-        "batchSize": 500,
-    })
+    r = await client.post(
+        "/bulk-actions",
+        json={
+            "accountId": "acc_tiny",
+            "target": {"ids": [1]},
+            "payload": {"updates": {"age": 1}},
+            "batchSize": 500,
+        },
+    )
     assert r.json()["batchSize"] == 20
 
 
@@ -96,9 +103,16 @@ async def test_throttled_account_does_not_block_others(client, bulk_worker, pool
     for a in (slow, fast):
         await pool.execute(
             "INSERT INTO contacts (account_id, name, email, age) "
-            "SELECT $1, 'n'||g, 'e'||g||'.'||$1||'@example.com', 20 FROM generate_series(1, 12) g", a)
-    rl = limiter(redis_client, rate_limit_per_minute=4, rate_limit_window_ms=1000,
-                 rate_limit_jitter_ms=50, rate_limit_overrides={fast: 10_000})
+            "SELECT $1, 'n'||g, 'e'||g||'.'||$1||'@example.com', 20 FROM generate_series(1, 12) g",
+            a,
+        )
+    rl = limiter(
+        redis_client,
+        rate_limit_per_minute=4,
+        rate_limit_window_ms=1000,
+        rate_limit_jitter_ms=50,
+        rate_limit_overrides={fast: 10_000},
+    )
     bulk_worker.rate_gate = rl.acquire
     try:
         body = {"target": {"filter": {"age": 20}}, "payload": {"updates": {"age": 21}}, "batchSize": 4}
@@ -112,5 +126,5 @@ async def test_throttled_account_does_not_block_others(client, bulk_worker, pool
     finally:
         bulk_worker.rate_gate = None
     assert fast_stats["successCount"] == 12 and slow_stats["successCount"] == 12
-    assert fast_time < 1.5            # not stuck behind the throttled account
-    assert slow_time >= 2.0           # 12 entities at 4/sec: at least 3 windows
+    assert fast_time < 1.5  # not stuck behind the throttled account
+    assert slow_time >= 2.0  # 12 entities at 4/sec: at least 3 windows

@@ -20,10 +20,15 @@ async def logs(client, action_id, **params):
 
 async def test_ids_action_end_to_end_with_log_pagination(client, bulk_worker, account):
     acc, ids = account
-    r = await client.post("/bulk-actions", json={
-        "accountId": acc, "target": {"ids": ids + [987_654_321]},
-        "payload": {"updates": {"status": "churned"}}, "batchSize": 4,
-    })
+    r = await client.post(
+        "/bulk-actions",
+        json={
+            "accountId": acc,
+            "target": {"ids": ids + [987_654_321]},
+            "payload": {"updates": {"status": "churned"}},
+            "batchSize": 4,
+        },
+    )
     stats = await wait_for_terminal(client, r.json()["id"])
     assert stats["status"] == "completed"
     assert (stats["total"], stats["successCount"], stats["failureCount"]) == (11, 10, 1)
@@ -42,8 +47,11 @@ async def test_ids_action_end_to_end_with_log_pagination(client, bulk_worker, ac
 async def test_csv_end_to_end(client, bulk_worker, account):
     acc, ids = account
     content = f"id,age,status\n{ids[0]},41,customer\n{ids[1]},abc,\n"
-    r = await client.post("/bulk-actions/csv", data={"accountId": acc, "batchSize": "1"},
-                          files={"file": ("u.csv", content.encode(), "text/csv")})
+    r = await client.post(
+        "/bulk-actions/csv",
+        data={"accountId": acc, "batchSize": "1"},
+        files={"file": ("u.csv", content.encode(), "text/csv")},
+    )
     stats = await wait_for_terminal(client, r.json()["id"])
     assert (stats["successCount"], stats["failureCount"]) == (1, 1)
 
@@ -58,9 +66,14 @@ async def test_rate_limited_batch_waits_then_completes(client, bulk_worker, acco
 
     bulk_worker.rate_gate = gate
     try:
-        r = await client.post("/bulk-actions", json={
-            "accountId": acc, "target": {"ids": ids[:3]}, "payload": {"updates": {"age": 70}},
-        })
+        r = await client.post(
+            "/bulk-actions",
+            json={
+                "accountId": acc,
+                "target": {"ids": ids[:3]},
+                "payload": {"updates": {"age": 70}},
+            },
+        )
         stats = await wait_for_terminal(client, r.json()["id"])
     finally:
         bulk_worker.rate_gate = None
@@ -77,9 +90,14 @@ async def test_failing_batch_retries_then_marks_items_failed(client, bulk_worker
         raise RuntimeError("downstream exploded")
 
     monkeypatch.setattr(BulkUpdateHandler, "process_batch", boom)
-    r = await client.post("/bulk-actions", json={
-        "accountId": acc, "target": {"ids": ids[:2]}, "payload": {"updates": {"age": 71}},
-    })
+    r = await client.post(
+        "/bulk-actions",
+        json={
+            "accountId": acc,
+            "target": {"ids": ids[:2]},
+            "payload": {"updates": {"age": 71}},
+        },
+    )
     stats = await wait_for_terminal(client, r.json()["id"], timeout=30)
     assert len(attempts) == 3  # batch_attempts, with backoff between
     assert stats["status"] == "completed" and stats["failureCount"] == 2
@@ -94,7 +112,10 @@ async def test_reconciler_recovers_action_whose_enqueue_was_lost(client, bulk_wo
     await pool.execute(
         "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, payload, "
         "status, batch_size) VALUES ($1,$2,'contact','bulk_update','ids',$3,$4,'queued',2)",
-        action_id, acc, {"ids": ids[:2]}, {"updates": {"age": 72}},
+        action_id,
+        acc,
+        {"ids": ids[:2]},
+        {"updates": {"age": 72}},
     )
     await reconcile(pool, bulk_worker.queues)
     stats = await wait_for_terminal(client, str(action_id))

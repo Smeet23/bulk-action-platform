@@ -30,7 +30,9 @@ async def list_entities(
     table, cols = _columns(entity_type)
     rows = await pool.fetch(
         f"SELECT {cols} FROM {table} WHERE account_id = $1 AND id > $2 ORDER BY id LIMIT $3",
-        accountId, afterId, limit,
+        accountId,
+        afterId,
+        limit,
     )
     total = await pool.fetchval(f"SELECT count(*) FROM {table} WHERE account_id = $1", accountId)
     return {"total": total, "data": [dict(r) for r in rows]}

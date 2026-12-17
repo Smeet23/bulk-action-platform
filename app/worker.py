@@ -54,8 +54,11 @@ class BulkWorker:
         action_id, batch_no = job.data["actionId"], job.data["batchNo"]
         try:
             result = await engine.run_batch(
-                self.pool, action_id, batch_no,
-                rate_gate=self.rate_gate, on_progress=self.on_progress,
+                self.pool,
+                action_id,
+                batch_no,
+                rate_gate=self.rate_gate,
+                on_progress=self.on_progress,
             )
         except Exception as e:
             # attemptsMade counts finished attempts; this one is not counted yet.
@@ -70,8 +73,9 @@ class BulkWorker:
             # moveToDelayed skips the attempt counter, so waiting is not a failure.
             await job.moveToDelayed(int(time.time() * 1000) + result.delay_ms, token)
             if self.redis is not None:
-                await progress.publish(self.redis, action_id, "throttled",
-                                       {"batchNo": batch_no, "retryInMs": result.delay_ms})
+                await progress.publish(
+                    self.redis, action_id, "throttled", {"batchNo": batch_no, "retryInMs": result.delay_ms}
+                )
             raise DelayedError()
         if result.processed:
             log.info("batch %s/%d: %d entities", action_id[:8], batch_no, result.processed)
@@ -103,10 +107,17 @@ async def main() -> None:
         bw.rate_gate = SlidingWindowRateLimiter(redis, s).acquire
     await reconcile(pool, queues)
 
-    plan_worker = Worker(PLAN_QUEUE, bw.process_plan, {"connection": s.redis_url, "concurrency": s.planner_concurrency})
-    batch_worker = Worker(BATCH_QUEUE, bw.process_batch, {"connection": s.redis_url, "concurrency": s.batch_concurrency})
-    log.info("worker started (batch concurrency=%d, rate limit %s)", s.batch_concurrency,
-             f"{s.rate_limit_per_minute}/window" if s.rate_limit_enabled else "off")
+    plan_worker = Worker(
+        PLAN_QUEUE, bw.process_plan, {"connection": s.redis_url, "concurrency": s.planner_concurrency}
+    )
+    batch_worker = Worker(
+        BATCH_QUEUE, bw.process_batch, {"connection": s.redis_url, "concurrency": s.batch_concurrency}
+    )
+    log.info(
+        "worker started (batch concurrency=%d, rate limit %s)",
+        s.batch_concurrency,
+        f"{s.rate_limit_per_minute}/window" if s.rate_limit_enabled else "off",
+    )
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

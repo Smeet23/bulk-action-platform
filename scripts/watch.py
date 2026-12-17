@@ -18,9 +18,11 @@ def bar(d: dict, width: int = 32) -> str:
     pct = d["progressPercent"] or 0
     filled = int(width * pct / 100)
     rate = f"{d['entitiesPerMinute']:,}/min" if d.get("entitiesPerMinute") else "-"
-    return (f"[{'#' * filled}{'.' * (width - filled)}] {pct:6.2f}%  "
-            f"{d['processed']:,}/{d['total'] or 0:,}  ok={d['successCount']:,} "
-            f"fail={d['failureCount']:,} skip={d['skippedCount']:,}  {rate}  {d['status']}")
+    return (
+        f"[{'#' * filled}{'.' * (width - filled)}] {pct:6.2f}%  "
+        f"{d['processed']:,}/{d['total'] or 0:,}  ok={d['successCount']:,} "
+        f"fail={d['failureCount']:,} skip={d['skippedCount']:,}  {rate}  {d['status']}"
+    )
 
 
 def main() -> None:

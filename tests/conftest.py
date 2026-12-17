@@ -67,9 +67,9 @@ async def bulk_worker(pool):
     await redis.aclose()
 
 
-async def wait_for_terminal(client, action_id, timeout=20.0):
+async def wait_for_terminal(client, action_id, max_wait=20.0):
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    deadline = loop.time() + max_wait
     while True:
         stats = (await client.get(f"/bulk-actions/{action_id}/stats")).json()
         done = stats["status"] in ("completed", "failed", "cancelled") and stats["pending"] in (0, None)

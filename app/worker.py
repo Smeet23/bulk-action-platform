@@ -8,6 +8,7 @@ import asyncio
 import logging
 import signal
 import time
+from typing import Any
 
 import asyncpg
 import redis.asyncio as aioredis
@@ -40,7 +41,7 @@ class BulkWorker:
         if row:
             await progress.publish_snapshot(self.redis, dict(row))
 
-    async def process_plan(self, job: Job, token: str):
+    async def process_plan(self, job: Job, token: str) -> dict[str, Any]:
         action_id = job.data["actionId"]
         plan = await engine.plan_action(self.pool, action_id)
         if plan is None:
@@ -50,7 +51,7 @@ class BulkWorker:
         log.info("planned action %s: %d items in %d batches", action_id, plan.total, plan.batches)
         return {"total": plan.total, "batches": plan.batches}
 
-    async def process_batch(self, job: Job, token: str):
+    async def process_batch(self, job: Job, token: str) -> dict[str, Any]:
         action_id, batch_no = job.data["actionId"], job.data["batchNo"]
         try:
             result = await engine.run_batch(

@@ -10,6 +10,7 @@ Comment lines (": ping") every 15 s keep proxies from closing idle streams.
 import json
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
 import asyncpg
@@ -39,12 +40,12 @@ async def _stats(pool: asyncpg.Pool, action_id: uuid.UUID) -> dict[str, Any] | N
 
 
 @router.get("/{action_id}/progress", summary="Live progress (Server-Sent Events)")
-async def stream_progress(action_id: uuid.UUID, request: Request, pool: Pool):
+async def stream_progress(action_id: uuid.UUID, request: Request, pool: Pool) -> StreamingResponse:
     if await _stats(pool, action_id) is None:
         raise HTTPException(status_code=404, detail="bulk action not found")
     redis = request.app.state.redis
 
-    async def events():
+    async def events() -> AsyncIterator[str]:
         pubsub = redis.pubsub()
         # Subscribe BEFORE reading the snapshot so no update falls in the gap.
         await pubsub.subscribe(channel(str(action_id)))

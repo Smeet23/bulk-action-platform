@@ -20,6 +20,7 @@ import asyncpg
 
 from app.core.actions.base import BatchContext, Item, Outcome
 from app.core.registry import get_action, get_entity
+from app.db import DbConn, require_row
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
             elif action["source"] == "filter":
                 where, params = entity.build_filter(action["target"].get("filter", {}), first_param=3)
                 await conn.execute(
-                    f"INSERT INTO bulk_action_items (action_id, seq, entity_id) "
+                    f"INSERT INTO bulk_action_items (action_id, seq, entity_id) "  # noqa: S608 (registry identifiers + build_filter, values bound)
                     f"SELECT $1, (row_number() OVER (ORDER BY id) - 1)::int, id "
                     f"FROM {entity.table} WHERE account_id = $2 AND {where} "
                     f"ON CONFLICT DO NOTHING",
@@ -177,7 +178,7 @@ async def fail_batch(pool: asyncpg.Pool, action_id: str, batch_no: int, reason: 
 
 
 async def _settle_remaining(
-    conn: asyncpg.Connection, action_id: str, lo: int, hi: int, status: str, reason: str
+    conn: DbConn, action_id: str, lo: int, hi: int, status: str, reason: str
 ) -> dict[str, Any] | None:
     async with conn.transaction():
         seqs = await conn.fetch(
@@ -197,9 +198,7 @@ async def _settle_remaining(
         )
 
 
-async def _record_outcomes(
-    conn: asyncpg.Connection, action_id: str, outcomes: list[Outcome]
-) -> dict[str, Any]:
+async def _record_outcomes(conn: DbConn, action_id: str, outcomes: list[Outcome]) -> dict[str, Any]:
     await conn.execute(
         "UPDATE bulk_action_items AS i SET status = o.status, reason = o.reason, processed_at = now() "
         "FROM unnest($2::int[], $3::text[], $4::text[]) AS o(seq, status, reason) "
@@ -212,14 +211,17 @@ async def _record_outcomes(
     n_ok = sum(o.status == "success" for o in outcomes)
     n_fail = sum(o.status == "failed" for o in outcomes)
     n_skip = sum(o.status == "skipped" for o in outcomes)
-    row = await conn.fetchrow(
-        "UPDATE bulk_actions SET success_count = success_count + $2, "
-        "failure_count = failure_count + $3, skipped_count = skipped_count + $4, updated_at = now() "
-        "WHERE id = $1 RETURNING *",
-        action_id,
-        n_ok,
-        n_fail,
-        n_skip,
+    row = require_row(
+        await conn.fetchrow(
+            "UPDATE bulk_actions SET success_count = success_count + $2, "
+            "failure_count = failure_count + $3, skipped_count = skipped_count + $4, updated_at = now() "
+            "WHERE id = $1 RETURNING *",
+            action_id,
+            n_ok,
+            n_fail,
+            n_skip,
+        ),
+        "bulk action",
     )
     processed = row["success_count"] + row["failure_count"] + row["skipped_count"]
     if row["total"] is not None and processed >= row["total"] and row["status"] in ("running", "cancelled"):
@@ -230,5 +232,5 @@ async def _record_outcomes(
             action_id,
             final,
         )
-        row = done or row
-    return dict(row)
+        row = dict(done) if done else row
+    return row

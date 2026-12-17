@@ -15,7 +15,7 @@ async def action(pool, action_id):
 
 
 async def test_filter_update_snapshots_targets(pool, account, make_action):
-    acc, ids = account
+    acc, _ = account
     # Updating the field we filter on: a live keyset scan would lose rows;
     # the snapshot must not.
     aid = await make_action(
@@ -57,7 +57,7 @@ async def test_outcomes_not_found_other_account_and_unchanged(pool, account, mak
     other = await pool.fetchval("SELECT id FROM contacts WHERE account_id <> $1 LIMIT 1", acc)
     targets = [ids[0], 999_999_999] + ([other] if other else [])
     await pool.execute("UPDATE contacts SET age = 77 WHERE id = $1", ids[1])
-    aid = await make_action(acc, "ids", {"ids": targets + [ids[1]]}, {"updates": {"age": 77}})
+    aid = await make_action(acc, "ids", {"ids": [*targets, ids[1]]}, {"updates": {"age": 77}})
     await run_all(pool, aid)
     a = await action(pool, aid)
     logs = {

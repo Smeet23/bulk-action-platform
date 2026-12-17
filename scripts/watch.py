@@ -34,7 +34,9 @@ def main() -> None:
 
     t0 = time.monotonic()
     event = None
-    with httpx.stream("GET", f"{a.url}/bulk-actions/{a.action_id}/progress", timeout=None) as r:
+    url = f"{a.url}/bulk-actions/{a.action_id}/progress"
+    # No read timeout: the stream is long-lived; the server sends heartbeats.
+    with httpx.stream("GET", url, timeout=httpx.Timeout(10.0, read=None)) as r:
         r.raise_for_status()
         for line in r.iter_lines():
             if line.startswith("event: "):

@@ -1,6 +1,6 @@
 """One place that turns a bulk_actions row into API JSON (detail, stats, SSE)."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -18,7 +18,7 @@ def stats_view(row: dict[str, Any]) -> dict[str, Any]:
     per_minute = None
     eta = None
     if started:
-        end = completed or datetime.now(timezone.utc)
+        end = completed or datetime.now(UTC)
         elapsed = max((end - started).total_seconds(), 0.001)
         per_minute = round(processed / elapsed * 60)
         if total and not completed and processed:

@@ -121,7 +121,7 @@ async def test_throttled_account_does_not_block_others(client, bulk_worker, pool
         f_id = (await client.post("/bulk-actions", json={"accountId": fast, **body})).json()["id"]
         fast_stats = await wait_for_terminal(client, f_id)
         fast_time = time.monotonic() - t0
-        slow_stats = await wait_for_terminal(client, s_id, timeout=30)
+        slow_stats = await wait_for_terminal(client, s_id, max_wait=30)
         slow_time = time.monotonic() - t0
     finally:
         bulk_worker.rate_gate = None

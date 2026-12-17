@@ -1,5 +1,7 @@
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import redis.asyncio as aioredis
 from fastapi import FastAPI, Request
@@ -7,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.api import bulk_actions, entities, progress
 from app.config import get_settings
-from app.core.entities.base import InvalidRequest
+from app.core.entities.base import InvalidRequestError
 from app.core.rate_limiter import SlidingWindowRateLimiter
 from app.db import create_pool, run_migrations
 from app.queues import Queues
@@ -16,7 +18,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.pool = await create_pool()
     await run_migrations(app.state.pool)
     app.state.queues = Queues()
@@ -40,18 +42,18 @@ app.include_router(bulk_actions.router)
 app.include_router(entities.router)
 
 
-@app.exception_handler(InvalidRequest)
-async def invalid_request_handler(_: Request, exc: InvalidRequest):
+@app.exception_handler(InvalidRequestError)
+async def invalid_request_handler(_: Request, exc: InvalidRequestError) -> JSONResponse:
     return JSONResponse(status_code=422, content={"detail": str(exc)})
 
 
 @app.get("/health", tags=["meta"])
-async def health():
+async def health() -> dict[str, str]:
     await app.state.pool.fetchval("SELECT 1")
     return {"status": "ok"}
 
 
 @app.get("/rate-limits/{account_id}", tags=["meta"], summary="Account usage in the current rolling window")
-async def rate_limit_usage(account_id: str):
+async def rate_limit_usage(account_id: str) -> dict[str, Any]:
     usage = await app.state.limiter.usage(account_id)
     return {**usage, "enabled": get_settings().rate_limit_enabled}

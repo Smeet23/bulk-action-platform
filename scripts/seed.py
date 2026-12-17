@@ -93,7 +93,7 @@ async def write_csv(path: Path, count: int, account: str) -> None:
     with path.open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["id", "name", "status", "age", "email"])
-        for i, r in enumerate(rows):
+        for r in rows:
             w.writerow([r["id"], f"Updated Contact {r['id']}", rng.choice(STATUSES), rng.randint(20, 70), ""])
         # Deliberately bad rows so the logs have failures to show:
         w.writerow(["999999999", "Ghost", "active", "30", ""])  # not found

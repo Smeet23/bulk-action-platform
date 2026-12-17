@@ -9,9 +9,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Literal
 
-import asyncpg
-
 from app.core.entities.base import EntityDefinition
+from app.db import DbConn
 
 ItemStatus = Literal["success", "failed", "skipped"]
 
@@ -47,15 +46,15 @@ class BulkActionHandler(ABC):
     @abstractmethod
     def validate_payload(self, entity: EntityDefinition, payload: dict[str, Any]) -> dict[str, Any]:
         """Validate and normalise the action payload at creation time.
-        Raise InvalidRequest on bad input. Runs in the API, before queuing."""
+        Raise InvalidRequestError on bad input. Runs in the API, before queuing."""
 
     def validate_csv_columns(self, entity: EntityDefinition, columns: list[str]) -> None:
-        """Check a CSV header. Only called when supports_csv is True."""
+        """Check a CSV header. Only called when supports_csv is True.
+        Default: accept any header; actions that take CSV override this."""
+        return None
 
     @abstractmethod
-    async def process_batch(
-        self, conn: asyncpg.Connection, ctx: BatchContext, items: list[Item]
-    ) -> list[Outcome]:
+    async def process_batch(self, conn: DbConn, ctx: BatchContext, items: list[Item]) -> list[Outcome]:
         """Apply the action to one batch, inside the caller's transaction.
         Must return exactly one Outcome per item. Per-entity problems become
         failed/skipped outcomes; raising means the whole batch is retried."""

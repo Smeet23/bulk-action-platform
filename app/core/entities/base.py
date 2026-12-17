@@ -12,7 +12,7 @@ from pydantic import BaseModel, ValidationError
 _FILTER_OPS = {"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
 
 
-class InvalidRequest(ValueError):
+class InvalidRequestError(ValueError):
     """A client error in a bulk action request (maps to HTTP 422)."""
 
 
@@ -36,7 +36,7 @@ class EntityDefinition:
         try:
             model = self.update_model.model_validate(data)
         except ValidationError as e:
-            raise InvalidRequest(_format_validation_error(e)) from None
+            raise InvalidRequestError(_format_validation_error(e)) from None
         return model.model_dump(mode="json", exclude_unset=True)
 
     def build_filter(self, filt: dict[str, Any], first_param: int) -> tuple[str, list[Any]]:
@@ -54,7 +54,7 @@ class EntityDefinition:
 
         for fname, cond in filt.items():
             if fname not in self.filterable:
-                raise InvalidRequest(
+                raise InvalidRequestError(
                     f"cannot filter on '{fname}'; filterable fields: {sorted(self.filterable)}"
                 )
             col_type = self.column_types[fname]
@@ -67,7 +67,7 @@ class EntityDefinition:
                     elif op in _FILTER_OPS:
                         clauses.append(f"{fname} {_FILTER_OPS[op]} {bind(value)}::{col_type}")
                     else:
-                        raise InvalidRequest(f"unknown filter operator '{op}' on '{fname}'")
+                        raise InvalidRequestError(f"unknown filter operator '{op}' on '{fname}'")
             else:
                 clauses.append(f"{fname} = {bind(cond)}::{col_type}")
         return (" AND ".join(clauses) or "TRUE"), params

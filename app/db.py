@@ -1,9 +1,23 @@
 import json
 from pathlib import Path
+from typing import Any
 
 import asyncpg
+from asyncpg.pool import PoolConnectionProxy
 
 from app.config import get_settings
+
+# A raw connection or one checked out of the pool: both expose the same API.
+type DbConn = asyncpg.Connection[asyncpg.Record] | PoolConnectionProxy[asyncpg.Record]
+
+
+def require_row(row: asyncpg.Record | None, what: str = "row") -> dict[str, Any]:
+    """For queries that must return a row (INSERT/UPDATE ... RETURNING on a row
+    we hold). Raises instead of asserting: asserts vanish under python -O."""
+    if row is None:
+        raise RuntimeError(f"expected {what}, query returned nothing")
+    return dict(row)
+
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
 _MIGRATION_LOCK = 724_001  # advisory lock key so concurrent api/worker boots don't race
@@ -15,9 +29,12 @@ async def _init_conn(conn: asyncpg.Connection) -> None:
 
 async def create_pool() -> asyncpg.Pool:
     s = get_settings()
-    return await asyncpg.create_pool(
+    pool = await asyncpg.create_pool(
         s.database_url, min_size=s.db_pool_min, max_size=s.db_pool_max, init=_init_conn
     )
+    if pool is None:  # only None when created without awaiting
+        raise RuntimeError("could not create the database pool")
+    return pool
 
 
 async def run_migrations(pool: asyncpg.Pool) -> None:

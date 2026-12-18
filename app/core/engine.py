@@ -208,14 +208,19 @@ async def _settle_remaining(
 
 
 async def _record_outcomes(conn: DbConn, action_id: str, outcomes: list[Outcome]) -> dict[str, Any]:
+    seqs = [o.seq for o in outcomes]
+    # The seq range is redundant but essential: a fresh action has no planner
+    # statistics, and without it Postgres reads every item of the action per batch.
     await conn.execute(
         "UPDATE bulk_action_items AS i SET status = o.status, reason = o.reason, processed_at = now() "
         "FROM unnest($2::int[], $3::text[], $4::text[]) AS o(seq, status, reason) "
-        "WHERE i.action_id = $1 AND i.seq = o.seq",
+        "WHERE i.action_id = $1 AND i.seq = o.seq AND i.seq BETWEEN $5 AND $6",
         action_id,
-        [o.seq for o in outcomes],
+        seqs,
         [o.status for o in outcomes],
         [o.reason for o in outcomes],
+        min(seqs),
+        max(seqs),
     )
     n_ok = sum(o.status == "success" for o in outcomes)
     n_fail = sum(o.status == "failed" for o in outcomes)

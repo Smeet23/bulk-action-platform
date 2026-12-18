@@ -1,12 +1,26 @@
 import csv
+import hashlib
 import io
+import json
 import re
 import uuid
+from collections.abc import Iterator
 from itertools import islice
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, BinaryIO, Literal
 
 import asyncpg
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -25,12 +39,21 @@ from app.core.entities.base import MAX_BIGINT, InvalidRequestError
 from app.core.progress import publish_snapshot
 from app.core.registry import ACTIONS, ENTITIES, get_action, get_entity
 from app.core.views import action_view, item_view, stats_view
-from app.db import require_row
+from app.db import DbConn, require_row
 from app.queues import Queues
 
 router = APIRouter(prefix="/bulk-actions", tags=["bulk-actions"], dependencies=[Depends(current_account)])
 
 Qs = Annotated[Queues, Depends(get_queues)]
+IdempotencyKey = Annotated[
+    str | None,
+    Header(
+        alias="Idempotency-Key",
+        min_length=1,
+        max_length=255,
+        description="Repeat a create safely: the same key returns the original action",
+    ),
+]
 
 ACTION_STATUSES = {"queued", "running", "completed", "failed", "cancelled"}
 ITEM_STATUSES = {"success", "failed", "skipped"}
@@ -90,6 +113,109 @@ def _batch_size(requested: int | None, account_id: str) -> int:
     return size
 
 
+def _sha256(file: BinaryIO) -> "hashlib._Hash":
+    digest = hashlib.sha256()
+    while chunk := file.read(1 << 20):
+        digest.update(chunk)
+    return digest
+
+
+async def _store_csv_rows(
+    conn: DbConn,
+    action_id: uuid.UUID,
+    reader: Iterator[list[str]],
+    id_idx: int,
+    fields: list[tuple[int, str]],
+) -> None:
+    """Stream rows into the work list in chunks. Any error rolls back the upload."""
+    max_rows = get_settings().max_csv_rows
+
+    def parse_chunk() -> list[list[str]]:
+        return list(islice(reader, CSV_CHUNK))
+
+    seq = 0
+    try:
+        while chunk := await run_in_threadpool(parse_chunk):
+            seqs, ids, datas = [], [], []
+            for cells in chunk:
+                if not any(c.strip() for c in cells):
+                    continue  # blank line
+                if any("\x00" in c for c in cells):
+                    raise InvalidRequestError(f"CSV row {seq + 1} contains NUL characters")
+                raw_id = cells[id_idx].strip() if id_idx < len(cells) else ""
+                seqs.append(seq)
+                ids.append(_parse_csv_id(raw_id))
+                datas.append({c: cells[i].strip() for i, c in fields if i < len(cells) and cells[i].strip()})
+                seq += 1
+            if seq > max_rows:
+                raise InvalidRequestError(f"CSV is limited to {max_rows} rows; split the file")
+            await conn.execute(
+                "INSERT INTO bulk_action_items (action_id, seq, entity_id, data) "
+                "SELECT $1, s, e, d FROM unnest($2::int[], $3::bigint[], $4::jsonb[]) AS u(s, e, d)",
+                action_id,
+                seqs,
+                ids,
+                datas,
+            )
+    except (UnicodeDecodeError, csv.Error) as e:
+        raise InvalidRequestError(f"could not parse CSV: {e}") from None
+    if seq == 0:
+        raise InvalidRequestError("CSV has a header but no rows")
+
+
+async def _insert_action(
+    conn: DbConn,
+    *,
+    account: str,
+    entity_type: str,
+    action_type: str,
+    source: str,
+    target: dict[str, Any],
+    payload: dict[str, Any],
+    batch_size: int,
+    key: str | None,
+    request_hash: str | None,
+) -> tuple[dict[str, Any], bool]:
+    """Returns (action, created). created is False when the key was used before.
+    A concurrent request with the same key waits here until the first commits."""
+    row = await conn.fetchrow(
+        "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
+        "payload, status, batch_size, idempotency_key, request_hash) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10) "
+        "ON CONFLICT (account_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING "
+        "RETURNING *",
+        uuid.uuid4(),
+        account,
+        entity_type,
+        action_type,
+        source,
+        target,
+        payload,
+        batch_size,
+        key,
+        request_hash,
+    )
+    if row is not None:
+        return dict(row), True
+    existing = require_row(
+        await conn.fetchrow(
+            "SELECT * FROM bulk_actions WHERE account_id = $1 AND idempotency_key = $2", account, key
+        ),
+        "action for the idempotency key",
+    )
+    if existing["request_hash"] != request_hash:
+        raise InvalidRequestError("Idempotency-Key was already used for a different request")
+    return existing, False
+
+
+async def _respond(row: dict[str, Any], created: bool, queues: Queues, response: Response) -> dict[str, Any]:
+    if row["status"] == "queued":  # on a replay too: the first attempt may have died before this
+        await queues.enqueue_plan(str(row["id"]))
+    if not created:
+        response.headers["Idempotency-Replayed"] = "true"
+    return action_view(row)
+
+
 # ---------------------------------------------------------------- registry
 
 
@@ -113,7 +239,12 @@ async def registry() -> dict[str, Any]:
 
 @router.post("", status_code=202, summary="Create a bulk action (target by ids or filter)")
 async def create_bulk_action(
-    body: CreateBulkAction, account: Account, pool: Pool, queues: Qs
+    body: CreateBulkAction,
+    account: Account,
+    pool: Pool,
+    queues: Qs,
+    response: Response,
+    idempotency_key: IdempotencyKey = None,
 ) -> dict[str, Any]:
     entity = get_entity(body.entityType)
     handler = get_action(body.actionType)
@@ -125,23 +256,32 @@ async def create_bulk_action(
     elif body.target.all:
         source, target = "all", {"all": True}
     else:
-        source, target = "ids", {"ids": body.target.ids}
+        source, target = "ids", {"idCount": len(body.target.ids or [])}
 
-    action_id = uuid.uuid4()
-    row = await pool.fetchrow(
-        "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
-        "payload, status, batch_size) VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8) RETURNING *",
-        action_id,
-        account,
-        entity.name,
-        handler.type,
-        source,
-        target,
-        payload,
-        _batch_size(body.batchSize, account),
-    )
-    await queues.enqueue_plan(str(action_id))
-    return action_view(require_row(row))
+    request = json.dumps(body.model_dump(), sort_keys=True).encode()
+    async with pool.acquire() as conn, conn.transaction():
+        row, created = await _insert_action(
+            conn,
+            account=account,
+            entity_type=entity.name,
+            action_type=handler.type,
+            source=source,
+            target=target,
+            payload=payload,
+            batch_size=_batch_size(body.batchSize, account),
+            key=idempotency_key,
+            request_hash=hashlib.sha256(request).hexdigest() if idempotency_key else None,
+        )
+        if created and source == "ids":
+            # Straight into the work list, like CSV rows: the action row stays small.
+            await conn.execute(
+                "INSERT INTO bulk_action_items (action_id, seq, entity_id) "
+                "SELECT $1, (u.ord - 1)::int, u.id "
+                "FROM unnest($2::bigint[]) WITH ORDINALITY AS u(id, ord)",
+                row["id"],
+                body.target.ids,
+            )
+    return await _respond(row, created, queues, response)
 
 
 @router.post("/csv", status_code=202, summary="Create a bulk action from a CSV of per-row values")
@@ -149,15 +289,24 @@ async def create_bulk_action_csv(
     account: Account,
     pool: Pool,
     queues: Qs,
+    response: Response,
     file: Annotated[UploadFile, File(description="CSV with an 'id' column plus field columns")],
     entityType: Annotated[str, Form()] = "contact",
     actionType: Annotated[str, Form()] = "bulk_update",
     batchSize: Annotated[int | None, Form(ge=1)] = None,
+    idempotency_key: IdempotencyKey = None,
 ) -> dict[str, Any]:
     entity = get_entity(entityType)
     handler = get_action(actionType)
     if not handler.supports_csv:
         raise InvalidRequestError(f"action '{handler.type}' does not accept CSV input")
+
+    request_hash = None
+    if idempotency_key:
+        digest = await run_in_threadpool(_sha256, file.file)
+        digest.update(json.dumps(["csv", entityType, actionType, batchSize]).encode())
+        request_hash = digest.hexdigest()
+        await file.seek(0)
 
     text = io.TextIOWrapper(file.file, encoding="utf-8-sig", newline="")
     reader = csv.reader(text)
@@ -174,57 +323,22 @@ async def create_bulk_action_csv(
     id_idx = columns.index("id")
     fields = [(i, c) for i, c in enumerate(columns) if i != id_idx]
 
-    max_rows = get_settings().max_csv_rows
-
-    def parse_chunk() -> list[list[str]]:
-        return list(islice(reader, CSV_CHUNK))
-
-    action_id = uuid.uuid4()
     async with pool.acquire() as conn, conn.transaction():
-        await conn.execute(
-            "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
-            "payload, status, batch_size) VALUES ($1,$2,$3,$4,'csv',$5,'{}'::jsonb,'queued',$6)",
-            action_id,
-            account,
-            entity.name,
-            handler.type,
-            {"filename": file.filename, "columns": columns},
-            _batch_size(batchSize, account),
+        row, created = await _insert_action(
+            conn,
+            account=account,
+            entity_type=entity.name,
+            action_type=handler.type,
+            source="csv",
+            target={"filename": file.filename, "columns": columns},
+            payload={},
+            batch_size=_batch_size(batchSize, account),
+            key=idempotency_key,
+            request_hash=request_hash,
         )
-        seq = 0
-        try:
-            while chunk := await run_in_threadpool(parse_chunk):
-                seqs, ids, datas = [], [], []
-                for cells in chunk:
-                    if not any(c.strip() for c in cells):
-                        continue  # blank line
-                    if any("\x00" in c for c in cells):
-                        raise InvalidRequestError(f"CSV row {seq + 1} contains NUL characters")
-                    raw_id = cells[id_idx].strip() if id_idx < len(cells) else ""
-                    seqs.append(seq)
-                    ids.append(_parse_csv_id(raw_id))
-                    datas.append(
-                        {c: cells[i].strip() for i, c in fields if i < len(cells) and cells[i].strip()}
-                    )
-                    seq += 1
-                if seq > max_rows:
-                    raise InvalidRequestError(f"CSV is limited to {max_rows} rows; split the file")
-                await conn.execute(
-                    "INSERT INTO bulk_action_items (action_id, seq, entity_id, data) "
-                    "SELECT $1, s, e, d FROM unnest($2::int[], $3::bigint[], $4::jsonb[]) AS u(s, e, d)",
-                    action_id,
-                    seqs,
-                    ids,
-                    datas,
-                )
-        except (UnicodeDecodeError, csv.Error) as e:
-            raise InvalidRequestError(f"could not parse CSV: {e}") from None
-        if seq == 0:
-            raise InvalidRequestError("CSV has a header but no rows")
-        row = await conn.fetchrow("SELECT * FROM bulk_actions WHERE id = $1", action_id)
-
-    await queues.enqueue_plan(str(action_id))
-    return action_view(require_row(row))
+        if created:
+            await _store_csv_rows(conn, row["id"], reader, id_idx, fields)
+    return await _respond(row, created, queues, response)
 
 
 # -------------------------------------------------------------------- read

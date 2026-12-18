@@ -57,16 +57,7 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
 
         if action["total"] is None:
             entity = get_entity(action["entity_type"])
-            if action["source"] == "ids":
-                await conn.execute(
-                    "INSERT INTO bulk_action_items (action_id, seq, entity_id) "
-                    "SELECT $1, (u.ord - 1)::int, u.id "
-                    "FROM unnest($2::bigint[]) WITH ORDINALITY AS u(id, ord) "
-                    "ON CONFLICT DO NOTHING",
-                    action_id,
-                    action["target"]["ids"],
-                )
-            elif action["source"] in ("filter", "all"):
+            if action["source"] in ("filter", "all"):
                 where = "TRUE"
                 params: list[Any] = []
                 if action["source"] == "filter":
@@ -80,7 +71,7 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
                     action["account_id"],
                     *params,
                 )
-            # source == "csv": items were written at upload time.
+            # ids and csv: the request already wrote the items.
             total = await conn.fetchval(
                 "SELECT count(*) FROM bulk_action_items WHERE action_id = $1", action_id
             )

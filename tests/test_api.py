@@ -199,3 +199,12 @@ async def test_registry_lists_extension_points(api):
     assert {"type": "bulk_update", "supportsCsv": True} in reg["actions"]
     contact = next(e for e in reg["entities"] if e["name"] == "contact")
     assert set(contact["updatableFields"]) == {"name", "email", "age", "status"}
+
+
+async def test_id_list_is_stored_as_items_not_echoed_in_every_response(api, pool):
+    a = (await api.post("/bulk-actions", json=body(target={"ids": [7, 5, 9]}))).json()
+    assert a["target"] == {"idCount": 3}
+    items = await pool.fetch(
+        "SELECT entity_id FROM bulk_action_items WHERE action_id = $1 ORDER BY seq", uuid.UUID(a["id"])
+    )
+    assert [i["entity_id"] for i in items] == [7, 5, 9]

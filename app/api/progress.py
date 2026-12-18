@@ -11,18 +11,17 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator
-from typing import Annotated, Any
+from typing import Any
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from app.api.deps import get_pool
+from app.api.deps import Account, Pool
 from app.core.progress import channel, is_finished
 from app.core.views import stats_view
 
 router = APIRouter(prefix="/bulk-actions", tags=["bulk-actions"])
-Pool = Annotated[asyncpg.Pool, Depends(get_pool)]
 
 FLUSH_EVERY = 0.25
 THROTTLE_EVERY = 2.0
@@ -34,14 +33,18 @@ def sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
-async def _stats(pool: asyncpg.Pool, action_id: uuid.UUID) -> dict[str, Any] | None:
-    row = await pool.fetchrow("SELECT * FROM bulk_actions WHERE id = $1", action_id)
+async def _stats(pool: asyncpg.Pool, account: str, action_id: uuid.UUID) -> dict[str, Any] | None:
+    row = await pool.fetchrow(
+        "SELECT * FROM bulk_actions WHERE id = $1 AND account_id = $2", action_id, account
+    )
     return stats_view(dict(row)) if row else None
 
 
 @router.get("/{action_id}/progress", summary="Live progress (Server-Sent Events)")
-async def stream_progress(action_id: uuid.UUID, request: Request, pool: Pool) -> StreamingResponse:
-    if await _stats(pool, action_id) is None:
+async def stream_progress(
+    action_id: uuid.UUID, request: Request, account: Account, pool: Pool
+) -> StreamingResponse:
+    if await _stats(pool, account, action_id) is None:
         raise HTTPException(status_code=404, detail="bulk action not found")
     redis = request.app.state.redis
 
@@ -51,7 +54,7 @@ async def stream_progress(action_id: uuid.UUID, request: Request, pool: Pool) ->
         await pubsub.subscribe(channel(str(action_id)))
         try:
             yield "retry: 2000\n\n"
-            stats = await _stats(pool, action_id)
+            stats = await _stats(pool, account, action_id)
             if stats is None:
                 return
             yield sse("progress", stats)
@@ -79,7 +82,7 @@ async def stream_progress(action_id: uuid.UUID, request: Request, pool: Pool) ->
                 elif now - last_msg >= REPOLL_AFTER:
                     # Safety net: pub/sub is fire-and-forget, Postgres is the truth.
                     last_msg = now
-                    latest = await _stats(pool, action_id)
+                    latest = await _stats(pool, account, action_id)
 
                 if latest is not None and now - last_flush >= FLUSH_EVERY:
                     last_flush = last_beat = now

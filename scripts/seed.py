@@ -3,7 +3,8 @@
   python -m scripts.seed --count 100000 --accounts acc_1,acc_2 [--reset]
   python -m scripts.seed --csv data/contacts_update.csv --count 5000 --account acc_1
 
-The first form loads contacts into Postgres with COPY. The second writes a
+The first form loads contacts into Postgres with COPY and prints an API key
+per account. The second writes a
 sample bulk-update CSV (id + some field changes, with a few deliberately bad
 rows) for the CSV upload endpoint.
 """
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import asyncpg
 
+from app.auth import issue_key
 from app.config import get_settings
 from app.db import create_pool, run_migrations
 
@@ -62,7 +64,7 @@ async def seed_db(count: int, accounts: list[str], reset: bool) -> None:
     rng = random.Random(42)
     async with pool.acquire() as conn:
         if reset:
-            await conn.execute("TRUNCATE contacts, bulk_actions CASCADE")
+            await conn.execute("TRUNCATE contacts, bulk_actions, api_keys CASCADE")
         start = await conn.fetchval("SELECT coalesce(max(id), 0) FROM contacts")
         per_account = count // len(accounts)
         chunk = 50_000
@@ -75,7 +77,7 @@ async def seed_db(count: int, accounts: list[str], reset: bool) -> None:
                     "contacts", records=rows, columns=["account_id", "name", "email", "age", "status"]
                 )
             start += per_account
-            print(f"seeded {per_account} contacts for {account}")
+            print(f"seeded {per_account} contacts for {account}  X-API-Key: {await issue_key(conn, account)}")
         await conn.execute("ANALYZE contacts")
     await pool.close()
 

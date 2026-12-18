@@ -18,12 +18,12 @@ async def logs(client, action_id, **params):
             return out
 
 
-async def test_ids_action_end_to_end_with_log_pagination(client, bulk_worker, account):
+async def test_ids_action_end_to_end_with_log_pagination(client_for, bulk_worker, account):
     acc, ids = account
+    client = await client_for(acc)
     r = await client.post(
         "/bulk-actions",
         json={
-            "accountId": acc,
             "target": {"ids": [*ids, 987_654_321]},
             "payload": {"updates": {"status": "churned"}},
             "batchSize": 4,
@@ -44,20 +44,22 @@ async def test_ids_action_end_to_end_with_log_pagination(client, bulk_worker, ac
     assert contact["status"] == "churned"
 
 
-async def test_csv_end_to_end(client, bulk_worker, account):
+async def test_csv_end_to_end(client_for, bulk_worker, account):
     acc, ids = account
+    client = await client_for(acc)
     content = f"id,age,status\n{ids[0]},41,customer\n{ids[1]},abc,\n"
     r = await client.post(
         "/bulk-actions/csv",
-        data={"accountId": acc, "batchSize": "1"},
+        data={"batchSize": "1"},
         files={"file": ("u.csv", content.encode(), "text/csv")},
     )
     stats = await wait_for_terminal(client, r.json()["id"])
     assert (stats["successCount"], stats["failureCount"]) == (1, 1)
 
 
-async def test_rate_limited_batch_waits_then_completes(client, bulk_worker, account, pool):
+async def test_rate_limited_batch_waits_then_completes(client_for, bulk_worker, account, pool):
     acc, ids = account
+    client = await client_for(acc)
     calls = []
 
     async def gate(account_id, n):
@@ -69,7 +71,6 @@ async def test_rate_limited_batch_waits_then_completes(client, bulk_worker, acco
         r = await client.post(
             "/bulk-actions",
             json={
-                "accountId": acc,
                 "target": {"ids": ids[:3]},
                 "payload": {"updates": {"age": 70}},
             },
@@ -81,8 +82,9 @@ async def test_rate_limited_batch_waits_then_completes(client, bulk_worker, acco
     assert len(calls) == 2  # parked via moveToDelayed, not failed, then re-run
 
 
-async def test_failing_batch_retries_then_marks_items_failed(client, bulk_worker, account, monkeypatch):
+async def test_failing_batch_retries_then_marks_items_failed(client_for, bulk_worker, account, monkeypatch):
     acc, ids = account
+    client = await client_for(acc)
     attempts = []
 
     async def boom(self, conn, ctx, items):
@@ -93,7 +95,6 @@ async def test_failing_batch_retries_then_marks_items_failed(client, bulk_worker
     r = await client.post(
         "/bulk-actions",
         json={
-            "accountId": acc,
             "target": {"ids": ids[:2]},
             "payload": {"updates": {"age": 71}},
         },
@@ -105,8 +106,9 @@ async def test_failing_batch_retries_then_marks_items_failed(client, bulk_worker
     assert all("after 3 attempts" in x["reason"] for x in failed)
 
 
-async def test_reconciler_recovers_action_whose_enqueue_was_lost(client, bulk_worker, account, pool):
+async def test_reconciler_recovers_action_whose_enqueue_was_lost(client_for, bulk_worker, account, pool):
     acc, ids = account
+    client = await client_for(acc)
     action_id = uuid.uuid4()
     # Simulate: row committed, process died before the job reached Redis.
     await pool.execute(

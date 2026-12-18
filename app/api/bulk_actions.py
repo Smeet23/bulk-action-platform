@@ -8,9 +8,9 @@ from typing import Annotated, Any
 import asyncpg
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.api.deps import decode_cursor, encode_cursor, get_pool, get_queues
+from app.api.deps import Account, Pool, current_account, decode_cursor, encode_cursor, get_queues
 from app.config import get_settings
 from app.core.entities.base import InvalidRequestError
 from app.core.progress import publish_snapshot
@@ -19,9 +19,8 @@ from app.core.views import action_view, item_view, stats_view
 from app.db import require_row
 from app.queues import Queues
 
-router = APIRouter(prefix="/bulk-actions", tags=["bulk-actions"])
+router = APIRouter(prefix="/bulk-actions", tags=["bulk-actions"], dependencies=[Depends(current_account)])
 
-Pool = Annotated[asyncpg.Pool, Depends(get_pool)]
 Qs = Annotated[Queues, Depends(get_queues)]
 
 ACTION_STATUSES = {"queued", "running", "completed", "failed", "cancelled"}
@@ -52,7 +51,9 @@ class Target(BaseModel):
 
 
 class CreateBulkAction(BaseModel):
-    accountId: str = Field(min_length=1, max_length=100)
+    # forbid: an accountId (or a typo) in the body is an error, not silently ignored
+    model_config = ConfigDict(extra="forbid")
+
     entityType: str = "contact"
     actionType: str = "bulk_update"
     target: Target
@@ -91,7 +92,9 @@ async def registry() -> dict[str, Any]:
 
 
 @router.post("", status_code=202, summary="Create a bulk action (target by ids or filter)")
-async def create_bulk_action(body: CreateBulkAction, pool: Pool, queues: Qs) -> dict[str, Any]:
+async def create_bulk_action(
+    body: CreateBulkAction, account: Account, pool: Pool, queues: Qs
+) -> dict[str, Any]:
     entity = get_entity(body.entityType)
     handler = get_action(body.actionType)
     payload = handler.validate_payload(entity, body.payload)
@@ -107,13 +110,13 @@ async def create_bulk_action(body: CreateBulkAction, pool: Pool, queues: Qs) -> 
         "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
         "payload, status, batch_size) VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8) RETURNING *",
         action_id,
-        body.accountId,
+        account,
         entity.name,
         handler.type,
         source,
         target,
         payload,
-        _batch_size(body.batchSize, body.accountId),
+        _batch_size(body.batchSize, account),
     )
     await queues.enqueue_plan(str(action_id))
     return action_view(require_row(row))
@@ -121,10 +124,10 @@ async def create_bulk_action(body: CreateBulkAction, pool: Pool, queues: Qs) -> 
 
 @router.post("/csv", status_code=202, summary="Create a bulk action from a CSV of per-row values")
 async def create_bulk_action_csv(
+    account: Account,
     pool: Pool,
     queues: Qs,
     file: Annotated[UploadFile, File(description="CSV with an 'id' column plus field columns")],
-    accountId: Annotated[str, Form(min_length=1, max_length=100)],
     entityType: Annotated[str, Form()] = "contact",
     actionType: Annotated[str, Form()] = "bulk_update",
     batchSize: Annotated[int | None, Form(ge=1)] = None,
@@ -156,11 +159,11 @@ async def create_bulk_action_csv(
             "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
             "payload, status, batch_size) VALUES ($1,$2,$3,$4,'csv',$5,'{}'::jsonb,'queued',$6)",
             action_id,
-            accountId,
+            account,
             entity.name,
             handler.type,
             {"filename": file.filename, "columns": columns},
-            _batch_size(batchSize, accountId),
+            _batch_size(batchSize, account),
         )
         seq = 0
         try:
@@ -199,17 +202,14 @@ async def create_bulk_action_csv(
 
 @router.get("", summary="List bulk actions (newest first)")
 async def list_bulk_actions(
+    account: Account,
     pool: Pool,
-    accountId: str | None = None,
     status: str | None = Query(None, description="comma separated, e.g. queued,running"),
     limit: int = Query(20, ge=1, le=100),
     cursor: str | None = None,
 ) -> dict[str, Any]:
-    clauses: list[str] = []
-    params: list[Any] = []
-    if accountId:
-        params.append(accountId)
-        clauses.append(f"account_id = ${len(params)}")
+    clauses = ["account_id = $1"]
+    params: list[Any] = [account]
     if status:
         wanted = [s.strip() for s in status.split(",") if s.strip()]
         bad = set(wanted) - ACTION_STATUSES
@@ -222,7 +222,7 @@ async def list_bulk_actions(
         params += [datetime.fromisoformat(created), uuid.UUID(last_id)]
         clauses.append(f"(created_at, id) < (${len(params) - 1}, ${len(params)})")
     params.append(limit + 1)
-    where = " AND ".join(clauses) or "TRUE"
+    where = " AND ".join(clauses)
     rows = await pool.fetch(
         f"SELECT * FROM bulk_actions WHERE {where} "  # noqa: S608 (fixed clauses, values bound)
         f"ORDER BY created_at DESC, id DESC LIMIT ${len(params)}",
@@ -237,33 +237,37 @@ async def list_bulk_actions(
     return {"data": [action_view(dict(r)) for r in page], "nextCursor": next_cursor}
 
 
-async def _get_action_row(pool: asyncpg.Pool, action_id: uuid.UUID) -> dict[str, Any]:
-    row = await pool.fetchrow("SELECT * FROM bulk_actions WHERE id = $1", action_id)
+async def _get_action_row(pool: asyncpg.Pool, account: str, action_id: uuid.UUID) -> dict[str, Any]:
+    """Another account's action is a 404, not a 403, so ids cannot be probed."""
+    row = await pool.fetchrow(
+        "SELECT * FROM bulk_actions WHERE id = $1 AND account_id = $2", action_id, account
+    )
     if row is None:
         raise HTTPException(status_code=404, detail="bulk action not found")
     return dict(row)
 
 
 @router.get("/{action_id}", summary="Bulk action details")
-async def get_bulk_action(action_id: uuid.UUID, pool: Pool) -> dict[str, Any]:
-    return action_view(await _get_action_row(pool, action_id))
+async def get_bulk_action(action_id: uuid.UUID, account: Account, pool: Pool) -> dict[str, Any]:
+    return action_view(await _get_action_row(pool, account, action_id))
 
 
 @router.get("/{action_id}/stats", summary="Success / failure / skipped summary and progress")
-async def get_bulk_action_stats(action_id: uuid.UUID, pool: Pool) -> dict[str, Any]:
-    return stats_view(await _get_action_row(pool, action_id))
+async def get_bulk_action_stats(action_id: uuid.UUID, account: Account, pool: Pool) -> dict[str, Any]:
+    return stats_view(await _get_action_row(pool, account, action_id))
 
 
 @router.get("/{action_id}/logs", summary="Per-entity logs, filterable, cursor-paginated")
 async def get_bulk_action_logs(
     action_id: uuid.UUID,
+    account: Account,
     pool: Pool,
     status: str | None = Query(None, description="comma separated: success,failed,skipped"),
     entityId: int | None = None,
     limit: int = Query(100, ge=1, le=1000),
     cursor: str | None = None,
 ) -> dict[str, Any]:
-    await _get_action_row(pool, action_id)
+    await _get_action_row(pool, account, action_id)
     params: list[Any] = [action_id]
     clauses = ["action_id = $1", "status IS NOT NULL"]
     if status:
@@ -294,11 +298,15 @@ async def get_bulk_action_logs(
 
 
 @router.post("/{action_id}/cancel", summary="Cancel a queued or running bulk action")
-async def cancel_bulk_action(action_id: uuid.UUID, pool: Pool, request: Request) -> dict[str, Any]:
+async def cancel_bulk_action(
+    action_id: uuid.UUID, account: Account, pool: Pool, request: Request
+) -> dict[str, Any]:
     """Unprocessed entities are marked skipped ('action cancelled') as their
     batches come up; batches already in flight finish normally."""
     async with pool.acquire() as conn, conn.transaction():
-        row = await conn.fetchrow("SELECT * FROM bulk_actions WHERE id = $1 FOR UPDATE", action_id)
+        row = await conn.fetchrow(
+            "SELECT * FROM bulk_actions WHERE id = $1 AND account_id = $2 FOR UPDATE", action_id, account
+        )
         if row is None:
             raise HTTPException(status_code=404, detail="bulk action not found")
         if row["status"] not in ("queued", "running"):

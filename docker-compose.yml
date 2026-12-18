@@ -36,6 +36,8 @@ services:
     environment: &app-env
       DATABASE_URL: postgresql://bulk:bulk@postgres:5432/bulk
       REDIS_URL: redis://redis:6379/0
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-10000}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:

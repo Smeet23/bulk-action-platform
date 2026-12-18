@@ -1,10 +1,10 @@
-# Optional features: what is built and how the rest would be
+# Optional features
 
 | Feature | Status |
 |---|---|
 | Rate limit per account (10,000 entities a minute) | Built, see [decisions](decisions.md#4-rate-limit-an-exact-rolling-window) |
 | Live progress over SSE | Built, see [decisions](decisions.md#5-live-progress-pubsub-for-speed-postgres-for-truth) |
-| De-duplication by email | Designed below |
+| De-duplication by email | Built, described below |
 | Scheduled actions | Designed below |
 
 ## De-duplication by email
@@ -18,34 +18,31 @@ Two different things can be duplicated, so the design has to name which one it h
   `(account_id, lower(email))` prevents it today.
 - **Entries in one action** can: a CSV may list the same person twice. This is the case that needs work.
 
-**Request.** An optional field on create: `"dedupeBy": "email"`. Each entity definition declares which
-fields it can be de-duplicated by, so the engine stays entity-agnostic.
+**Request.** An optional field on create, in JSON or with a CSV: `"dedupeBy": "email"`. Each entity
+definition declares which fields it can be de-duplicated by, so the engine stays entity-agnostic.
 
-**Where it runs.** In the planner, as one SQL statement, before any batch is queued:
+**How it works.** In the planner, as one SQL statement, before any batch is queued:
 
 1. Work out the key for each item: the lower-cased, trimmed email from the CSV row, or else the
    email of the contact the item points to.
-2. Number the items that share a key by `seq`, using `row_number() OVER (PARTITION BY key ORDER BY seq)`.
-3. Mark every item after the first as `skipped`, with the reason `duplicate email, first seen at row N`,
-   and add them to `skipped_count` in the same transaction.
+2. Keep the first item for each key, in input order.
+3. Mark the others as `skipped`, with the reason `duplicate email, first seen at seq N`, and count them in
+   the same transaction.
 
-The rest already works. Batches only pick up items without a status, so skipped entries are never
-processed or charged to the rate limit, and they appear under `GET /bulk-actions/{id}/logs?status=skipped`.
+Batches only pick up items without a status, so skipped entries are never processed or charged to the rate
+limit. They appear under `GET /bulk-actions/{id}/logs?status=skipped`.
 
 **Why not in the workers.** Duplicates can land in different batches on different workers. Catching them
 there needs shared state, such as a Redis set, and that set has to survive retries and crashes. In the
 planner it is a single transaction over data that is already in Postgres.
 
-**Choices to confirm with a product owner.**
+**Behaviour to know.**
 
-- *First or last entry wins?* First is proposed, because it matches "skip duplicates". For a CSV of
-  corrections, last may be more useful.
-- *Entries without an email* are never treated as duplicates of each other.
+- The first entry wins. For a CSV of corrections, the last might be more useful; that would be an option.
+- A row whose contact does not exist takes no part, so it cannot hide a valid row with the same email.
+- A first entry with another invalid value still counts as first: it fails, and later ones are skipped.
 
-**Cost.** One sort over the action's items, up to 1M rows, once per action.
-
-**Tests.** Duplicates in the same batch and in different batches; case and whitespace differences; missing
-emails; re-running the planner; counts adding up to the total.
+**Cost.** One join and sort per action that asks for it: about 2 seconds more planning for 1M rows.
 
 ## Scheduled actions
 

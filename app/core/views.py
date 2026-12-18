@@ -49,6 +49,7 @@ def action_view(row: dict[str, Any]) -> dict[str, Any]:
         "source": row["source"],
         "target": row["target"],
         "payload": row["payload"],
+        "dedupeBy": row["dedupe_by"],
         "status": row["status"],
         "batchSize": row["batch_size"],
         "error": row["error"],

@@ -843,6 +843,90 @@
           ]
         }
       ]
+    },
+    {
+      "name": "7. De-duplication and scheduling",
+      "item": [
+        {
+          "name": "Skip duplicate emails",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bulk-actions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bulk-actions"
+              ]
+            },
+            "description": "The first contact is listed twice. With dedupeBy only its first entry is processed; the other is logged as skipped. CSV uploads take the same field.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"target\": {\n    \"ids\": [\n      {{contactId}},\n      {{contactId2}},\n      {{contactId}}\n    ]\n  },\n  \"payload\": {\n    \"updates\": {\n      \"age\": 33\n    }\n  },\n  \"dedupeBy\": \"email\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 202', () => pm.response.to.have.status(202));",
+                  "pm.collectionVariables.set('actionId', pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Duplicates in the log",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bulk-actions/{{actionId}}/logs?status=skipped",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bulk-actions",
+                "{{actionId}}",
+                "logs"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "skipped"
+                }
+              ]
+            },
+            "description": "Skipped entries say which entry came first."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

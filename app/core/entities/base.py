@@ -47,6 +47,8 @@ class EntityDefinition:
     # column name -> postgres type, used to cast JSON values in set-based SQL
     column_types: dict[str, str]
     filterable: frozenset[str] = field(default_factory=frozenset)
+    # text fields an action may be de-duplicated by
+    dedupe_fields: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def updatable_fields(self) -> list[str]:
@@ -63,6 +65,14 @@ class EntityDefinition:
             if isinstance(value, str) and "\x00" in value:
                 raise InvalidRequestError(f"{name}: must not contain NUL characters")
         return updates
+
+    def validate_dedupe_by(self, name: str | None) -> str | None:
+        if name is not None and name not in self.dedupe_fields:
+            raise InvalidRequestError(
+                f"dedupeBy: '{name}' is not supported for {self.name}; "
+                f"use one of {sorted(self.dedupe_fields)}"
+            )
+        return name
 
     def build_filter(self, filt: dict[str, Any], first_param: int) -> tuple[str, list[Any]]:
         """Turn {"status": "active", "age": {"gte": 30}, "id": [1,2]} into SQL.

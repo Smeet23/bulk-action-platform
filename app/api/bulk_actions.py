@@ -94,6 +94,7 @@ class CreateBulkAction(BaseModel):
     target: Target
     payload: dict[str, Any]
     batchSize: int | None = Field(default=None, ge=1)
+    dedupeBy: str | None = Field(default=None, description="Skip repeated values of this field, e.g. email")
 
 
 def _parse_csv_id(raw: str) -> int | None:
@@ -173,6 +174,7 @@ async def _insert_action(
     target: dict[str, Any],
     payload: dict[str, Any],
     batch_size: int,
+    dedupe_by: str | None,
     key: str | None,
     request_hash: str | None,
 ) -> tuple[dict[str, Any], bool]:
@@ -180,8 +182,8 @@ async def _insert_action(
     A concurrent request with the same key waits here until the first commits."""
     row = await conn.fetchrow(
         "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
-        "payload, status, batch_size, idempotency_key, request_hash) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10) "
+        "payload, status, batch_size, dedupe_by, idempotency_key, request_hash) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10,$11) "
         "ON CONFLICT (account_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING "
         "RETURNING *",
         uuid.uuid4(),
@@ -192,6 +194,7 @@ async def _insert_action(
         target,
         payload,
         batch_size,
+        dedupe_by,
         key,
         request_hash,
     )
@@ -228,6 +231,7 @@ async def registry() -> dict[str, Any]:
                 "name": e.name,
                 "updatableFields": e.updatable_fields,
                 "filterableFields": sorted(e.filterable),
+                "dedupeFields": sorted(e.dedupe_fields),
             }
             for e in ENTITIES.values()
         ],
@@ -249,6 +253,7 @@ async def create_bulk_action(
     entity = get_entity(body.entityType)
     handler = get_action(body.actionType)
     payload = handler.validate_payload(entity, body.payload)
+    dedupe_by = entity.validate_dedupe_by(body.dedupeBy)
     target: dict[str, Any]
     if body.target.filter is not None:
         entity.build_filter(body.target.filter, first_param=1)  # validate early, fail fast
@@ -269,6 +274,7 @@ async def create_bulk_action(
             target=target,
             payload=payload,
             batch_size=_batch_size(body.batchSize, account),
+            dedupe_by=dedupe_by,
             key=idempotency_key,
             request_hash=hashlib.sha256(request).hexdigest() if idempotency_key else None,
         )
@@ -294,17 +300,19 @@ async def create_bulk_action_csv(
     entityType: Annotated[str, Form()] = "contact",
     actionType: Annotated[str, Form()] = "bulk_update",
     batchSize: Annotated[int | None, Form(ge=1)] = None,
+    dedupeBy: Annotated[str | None, Form(description="Skip repeated values, e.g. email")] = None,
     idempotency_key: IdempotencyKey = None,
 ) -> dict[str, Any]:
     entity = get_entity(entityType)
     handler = get_action(actionType)
     if not handler.supports_csv:
         raise InvalidRequestError(f"action '{handler.type}' does not accept CSV input")
+    dedupe_by = entity.validate_dedupe_by(dedupeBy)
 
     request_hash = None
     if idempotency_key:
         digest = await run_in_threadpool(_sha256, file.file)
-        digest.update(json.dumps(["csv", entityType, actionType, batchSize]).encode())
+        digest.update(json.dumps(["csv", entityType, actionType, batchSize, dedupeBy]).encode())
         request_hash = digest.hexdigest()
         await file.seek(0)
 
@@ -333,6 +341,7 @@ async def create_bulk_action_csv(
             target={"filename": file.filename, "columns": columns},
             payload={},
             batch_size=_batch_size(batchSize, account),
+            dedupe_by=dedupe_by,
             key=idempotency_key,
             request_hash=request_hash,
         )

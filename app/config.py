@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     max_batch_size: int = 5000
     max_ids_per_request: int = 100_000
 
+    # Request limits
+    max_json_bytes: int = 5_000_000
+    max_upload_bytes: int = 100_000_000
+    max_csv_rows: int = 1_000_000
+
     # Worker
     batch_concurrency: int = 4
     planner_concurrency: int = 2

@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import Account, Pool
-from app.core.progress import channel, is_finished
+from app.core.progress import channel, is_finished, position
 from app.core.views import stats_view
 
 router = APIRouter(prefix="/bulk-actions", tags=["bulk-actions"])
@@ -63,26 +63,32 @@ async def stream_progress(
                 return
 
             latest: dict[str, Any] | None = None
+            seen = position(stats)
             now = time.monotonic()
             last_flush = last_msg = last_beat = now
             last_throttle = 0.0
             while True:
                 if await request.is_disconnected():
                     return
+                incoming: dict[str, Any] | None = None
                 msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=FLUSH_EVERY)
                 now = time.monotonic()
                 if msg is not None:
                     last_msg = now
                     env = json.loads(msg["data"])
                     if env["type"] == "progress":
-                        latest = env["data"]
+                        incoming = env["data"]
                     elif env["type"] == "throttled" and now - last_throttle >= THROTTLE_EVERY:
                         last_throttle = now
                         yield sse("throttled", env["data"])
                 elif now - last_msg >= REPOLL_AFTER:
                     # Safety net: pub/sub is fire-and-forget, Postgres is the truth.
                     last_msg = now
-                    latest = await _stats(pool, account, action_id)
+                    incoming = await _stats(pool, account, action_id)
+
+                # Workers publish after committing, so an older snapshot can arrive last.
+                if incoming is not None and position(incoming) >= seen:
+                    latest, seen = incoming, position(incoming)
 
                 if latest is not None and now - last_flush >= FLUSH_EVERY:
                     last_flush = last_beat = now

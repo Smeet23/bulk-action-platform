@@ -104,6 +104,8 @@ async def test_failing_batch_retries_then_marks_items_failed(client_for, bulk_wo
     assert stats["status"] == "completed" and stats["failureCount"] == 2
     failed = await logs(client, r.json()["id"], status="failed")
     assert all("after 3 attempts" in x["reason"] for x in failed)
+    # Logs are customer-facing: internal exception text stays in the server log.
+    assert not any("downstream exploded" in x["reason"] for x in failed)
 
 
 async def test_reconciler_recovers_action_whose_enqueue_was_lost(client_for, bulk_worker, account, pool):

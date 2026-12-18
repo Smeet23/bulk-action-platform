@@ -13,6 +13,9 @@ from app.core.actions.base import BatchContext, BulkActionHandler, Item, Outcome
 from app.core.entities.base import EntityDefinition, InvalidRequestError
 from app.db import DbConn
 
+# Errors caused by the values being written; retrying cannot fix them.
+_ENTITY_ERRORS = (asyncpg.IntegrityConstraintViolationError, asyncpg.DataError)
+
 
 class BulkUpdateHandler(BulkActionHandler):
     type = "bulk_update"
@@ -63,12 +66,13 @@ class BulkUpdateHandler(BulkActionHandler):
             return [outcomes[it.seq] for it in items]
 
         # 2. Lock and read current values (scoped to the account: an id from
-        #    another account is indistinguishable from a missing one).
+        #    another account is indistinguishable from a missing one). Always in
+        #    id order, so overlapping actions wait for each other, not deadlock.
         fields = sorted({f for rows in wanted.values() for _, u in rows for f in u})
         cols = ", ".join(fields)
         rows = await conn.fetch(
             f"SELECT id, {cols} FROM {entity.table} "  # noqa: S608 (identifiers from the entity registry, values bound)
-            f"WHERE account_id = $1 AND id = ANY($2::bigint[]) FOR UPDATE",
+            f"WHERE account_id = $1 AND id = ANY($2::bigint[]) ORDER BY id FOR UPDATE",
             ctx.account_id,
             list(wanted),
         )
@@ -96,19 +100,21 @@ class BulkUpdateHandler(BulkActionHandler):
 
         # 4. Apply. Fast path: one set-based UPDATE for the batch. If a
         #    constraint fails (e.g. duplicate email), redo row by row inside
-        #    savepoints so only the offending entities fail.
+        #    savepoints so only the offending entities fail. Other errors
+        #    (deadlock, lost connection) are nobody's data: they propagate, the
+        #    transaction rolls back and the whole batch is retried.
         if changes:
             try:
                 async with conn.transaction():
                     await self._apply(conn, ctx, changes)
                 failed: dict[int, str] = {}
-            except asyncpg.PostgresError:
+            except _ENTITY_ERRORS:
                 failed = {}
                 for eid, diff in changes.items():
                     try:
                         async with conn.transaction():
                             await self._apply(conn, ctx, {eid: diff})
-                    except asyncpg.PostgresError as e:
+                    except _ENTITY_ERRORS as e:
                         failed[eid] = _describe_pg_error(e)
             for eid, seqs in change_seqs.items():
                 for seq in seqs:

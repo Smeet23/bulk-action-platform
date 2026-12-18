@@ -66,8 +66,11 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
                     action_id,
                     action["target"]["ids"],
                 )
-            elif action["source"] == "filter":
-                where, params = entity.build_filter(action["target"].get("filter", {}), first_param=3)
+            elif action["source"] in ("filter", "all"):
+                where = "TRUE"
+                params: list[Any] = []
+                if action["source"] == "filter":
+                    where, params = entity.build_filter(action["target"]["filter"], first_param=3)
                 await conn.execute(
                     f"INSERT INTO bulk_action_items (action_id, seq, entity_id) "  # noqa: S608 (registry identifiers + build_filter, values bound)
                     f"SELECT $1, (row_number() OVER (ORDER BY id) - 1)::int, id "

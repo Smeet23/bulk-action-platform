@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.api.deps import Account, Pool
+from app.api.deps import Account, EntityIdPath, EntityIdQuery, Pool
 from app.core.registry import get_entity
 
 router = APIRouter(prefix="/entities", tags=["entities"])
@@ -23,7 +23,7 @@ async def list_entities(
     account: Account,
     pool: Pool,
     limit: int = Query(20, ge=1, le=500),
-    afterId: int = 0,
+    afterId: EntityIdQuery = 0,
 ) -> dict[str, Any]:
     table, cols = _columns(entity_type)
     # S608: table and column names come from the entity registry, never from input.
@@ -41,7 +41,9 @@ async def list_entities(
 
 
 @router.get("/{entity_type}/{entity_id}", summary="Get one record")
-async def get_entity_record(entity_type: str, entity_id: int, account: Account, pool: Pool) -> dict[str, Any]:
+async def get_entity_record(
+    entity_type: str, entity_id: EntityIdPath, account: Account, pool: Pool
+) -> dict[str, Any]:
     table, cols = _columns(entity_type)
     row = await pool.fetchrow(
         f"SELECT {cols} FROM {table} WHERE id = $1 AND account_id = $2",  # noqa: S608

@@ -54,8 +54,12 @@ async def test_plan_rerun_is_noop(pool, account, make_action):
 
 async def test_outcomes_not_found_other_account_and_unchanged(pool, account, make_action):
     acc, ids = account
-    other = await pool.fetchval("SELECT id FROM contacts WHERE account_id <> $1 LIMIT 1", acc)
-    targets = [ids[0], 999_999_999] + ([other] if other else [])
+    other = await pool.fetchval(
+        "INSERT INTO contacts (account_id, name, email, age) "
+        "VALUES ('acc_other', 'Other', $1 || '@example.com', 20) RETURNING id",
+        acc,
+    )
+    targets = [ids[0], 999_999_999, other]
     await pool.execute("UPDATE contacts SET age = 77 WHERE id = $1", ids[1])
     aid = await make_action(acc, "ids", {"ids": [*targets, ids[1]]}, {"updates": {"age": 77}})
     await run_all(pool, aid)
@@ -68,8 +72,9 @@ async def test_outcomes_not_found_other_account_and_unchanged(pool, account, mak
     }
     assert logs[ids[0]]["status"] == "success"
     assert logs[999_999_999]["reason"] == "entity not found in account"
-    if other:
-        assert logs[other]["status"] == "failed"  # cross-account ids are invisible
+    # Another account's id looks exactly like one that does not exist.
+    assert (logs[other]["status"], logs[other]["reason"]) == ("failed", "entity not found in account")
+    assert await pool.fetchval("SELECT age FROM contacts WHERE id = $1", other) == 20
     assert logs[ids[1]]["status"] == "skipped"
     assert a["status"] == "completed"
     assert a["success_count"] + a["failure_count"] + a["skipped_count"] == a["total"]

@@ -1,18 +1,27 @@
 import csv
 import io
+import re
 import uuid
-from datetime import datetime
 from itertools import islice
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import asyncpg
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.api.deps import Account, Pool, current_account, decode_cursor, encode_cursor, get_queues
+from app.api.deps import (
+    Account,
+    EntityIdQuery,
+    Pool,
+    current_account,
+    decode_list_cursor,
+    decode_log_cursor,
+    encode_cursor,
+    get_queues,
+)
 from app.config import get_settings
-from app.core.entities.base import InvalidRequestError
+from app.core.entities.base import MAX_BIGINT, InvalidRequestError
 from app.core.progress import publish_snapshot
 from app.core.registry import ACTIONS, ENTITIES, get_action, get_entity
 from app.core.views import action_view, item_view, stats_view
@@ -32,13 +41,16 @@ CSV_CHUNK = 5000
 
 
 class Target(BaseModel):
-    ids: list[int] | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[Annotated[int, Field(strict=True, ge=1, le=MAX_BIGINT)]] | None = None
     filter: dict[str, Any] | None = None
+    all: Literal[True] | None = None
 
     @model_validator(mode="after")
     def _exactly_one(self):
-        if (self.ids is None) == (self.filter is None):
-            raise ValueError("target needs exactly one of 'ids' or 'filter'")
+        if sum(x is not None for x in (self.ids, self.filter, self.all)) != 1:
+            raise ValueError("target needs exactly one of 'ids', 'filter' or 'all'")
         if self.ids is not None:
             if not self.ids:
                 raise ValueError("target.ids must not be empty")
@@ -59,6 +71,14 @@ class CreateBulkAction(BaseModel):
     target: Target
     payload: dict[str, Any]
     batchSize: int | None = Field(default=None, ge=1)
+
+
+def _parse_csv_id(raw: str) -> int | None:
+    """None for anything that cannot be an id; the row is then logged as failed.
+    ASCII digits only: str.isdigit() also accepts characters int() rejects."""
+    if re.fullmatch(r"[0-9]{1,19}", raw) and 1 <= int(raw) <= MAX_BIGINT:
+        return int(raw)
+    return None
 
 
 def _batch_size(requested: int | None, account_id: str) -> int:
@@ -102,6 +122,8 @@ async def create_bulk_action(
     if body.target.filter is not None:
         entity.build_filter(body.target.filter, first_param=1)  # validate early, fail fast
         source, target = "filter", {"filter": body.target.filter}
+    elif body.target.all:
+        source, target = "all", {"all": True}
     else:
         source, target = "ids", {"ids": body.target.ids}
 
@@ -146,6 +168,8 @@ async def create_bulk_action_csv(
     if not header:
         raise InvalidRequestError("CSV is empty")
     columns = [h.strip() for h in header]
+    if len(set(columns)) != len(columns):
+        raise InvalidRequestError("CSV has duplicate column names")
     handler.validate_csv_columns(entity, columns)
     id_idx = columns.index("id")
     fields = [(i, c) for i, c in enumerate(columns) if i != id_idx]
@@ -174,9 +198,11 @@ async def create_bulk_action_csv(
                 for cells in chunk:
                     if not any(c.strip() for c in cells):
                         continue  # blank line
+                    if any("\x00" in c for c in cells):
+                        raise InvalidRequestError(f"CSV row {seq + 1} contains NUL characters")
                     raw_id = cells[id_idx].strip() if id_idx < len(cells) else ""
                     seqs.append(seq)
-                    ids.append(int(raw_id) if raw_id.isdigit() else None)
+                    ids.append(_parse_csv_id(raw_id))
                     datas.append(
                         {c: cells[i].strip() for i, c in fields if i < len(cells) and cells[i].strip()}
                     )
@@ -222,8 +248,7 @@ async def list_bulk_actions(
         params.append(wanted)
         clauses.append(f"status = ANY(${len(params)}::text[])")
     if cursor:
-        created, last_id = decode_cursor(cursor)
-        params += [datetime.fromisoformat(created), uuid.UUID(last_id)]
+        params += decode_list_cursor(cursor)
         clauses.append(f"(created_at, id) < (${len(params) - 1}, ${len(params)})")
     params.append(limit + 1)
     where = " AND ".join(clauses)
@@ -267,7 +292,7 @@ async def get_bulk_action_logs(
     account: Account,
     pool: Pool,
     status: str | None = Query(None, description="comma separated: success,failed,skipped"),
-    entityId: int | None = None,
+    entityId: EntityIdQuery | None = None,
     limit: int = Query(100, ge=1, le=1000),
     cursor: str | None = None,
 ) -> dict[str, Any]:
@@ -285,7 +310,7 @@ async def get_bulk_action_logs(
         params.append(entityId)
         clauses.append(f"entity_id = ${len(params)}")
     if cursor:
-        params.append(int(decode_cursor(cursor)))
+        params.append(decode_log_cursor(cursor))
         clauses.append(f"seq > ${len(params)}")
     params.append(limit + 1)
     rows = await pool.fetch(

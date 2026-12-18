@@ -5,11 +5,32 @@ register it. No engine, planner or API code changes.
 """
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 _FILTER_OPS = {"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+
+MAX_BIGINT = 2**63 - 1
+MAX_INT = 2**31 - 1
+
+# What a filter value must look like for each column type. Checked when the
+# action is created: a bad value must be a 422, not a failure in the planner.
+_Bigint = Annotated[int, Field(strict=True, ge=-MAX_BIGINT - 1, le=MAX_BIGINT)]
+_Integer = Annotated[int, Field(strict=True, ge=-MAX_INT - 1, le=MAX_INT)]
+_Text = Annotated[str, Field(strict=True, pattern=r"^[^\x00]*$")]  # Postgres text cannot hold NUL
+_NonEmpty = Field(min_length=1)
+
+_FILTER_ONE: dict[str, TypeAdapter[Any]] = {
+    "bigint": TypeAdapter(_Bigint),
+    "integer": TypeAdapter(_Integer),
+    "text": TypeAdapter(_Text),
+}
+_FILTER_MANY: dict[str, TypeAdapter[Any]] = {
+    "bigint": TypeAdapter(Annotated[list[_Bigint], _NonEmpty]),
+    "integer": TypeAdapter(Annotated[list[_Integer], _NonEmpty]),
+    "text": TypeAdapter(Annotated[list[_Text], _NonEmpty]),
+}
 
 
 class InvalidRequestError(ValueError):
@@ -37,14 +58,23 @@ class EntityDefinition:
             model = self.update_model.model_validate(data)
         except ValidationError as e:
             raise InvalidRequestError(_format_validation_error(e)) from None
-        return model.model_dump(mode="json", exclude_unset=True)
+        updates = model.model_dump(mode="json", exclude_unset=True)
+        for name, value in updates.items():
+            if isinstance(value, str) and "\x00" in value:
+                raise InvalidRequestError(f"{name}: must not contain NUL characters")
+        return updates
 
     def build_filter(self, filt: dict[str, Any], first_param: int) -> tuple[str, list[Any]]:
         """Turn {"status": "active", "age": {"gte": 30}, "id": [1,2]} into SQL.
 
         Field names are checked against a whitelist; values are always bound
-        parameters, never interpolated.
+        parameters, never interpolated. Every field must carry a condition: an
+        empty one would silently match the whole account.
         """
+        if not filt:
+            raise InvalidRequestError(
+                'filter must not be empty; to target every record use {"all": true} instead'
+            )
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -59,18 +89,26 @@ class EntityDefinition:
                 )
             col_type = self.column_types[fname]
             if isinstance(cond, list):
-                clauses.append(f"{fname} = ANY({bind(cond)}::{col_type}[])")
-            elif isinstance(cond, dict):
-                for op, value in cond.items():
-                    if op == "in":
-                        clauses.append(f"{fname} = ANY({bind(value)}::{col_type}[])")
-                    elif op in _FILTER_OPS:
-                        clauses.append(f"{fname} {_FILTER_OPS[op]} {bind(value)}::{col_type}")
-                    else:
-                        raise InvalidRequestError(f"unknown filter operator '{op}' on '{fname}'")
-            else:
-                clauses.append(f"{fname} = {bind(cond)}::{col_type}")
-        return (" AND ".join(clauses) or "TRUE"), params
+                cond = {"in": cond}
+            elif not isinstance(cond, dict):
+                cond = {"eq": cond}
+            if not cond:
+                raise InvalidRequestError(f"filter on '{fname}' has no condition")
+            for op, value in cond.items():
+                if op != "in" and op not in _FILTER_OPS:
+                    raise InvalidRequestError(f"unknown filter operator '{op}' on '{fname}'")
+                adapter = (_FILTER_MANY if op == "in" else _FILTER_ONE)[col_type]
+                try:
+                    value = adapter.validate_python(value)
+                except ValidationError as e:
+                    raise InvalidRequestError(
+                        f"filter on '{fname}' ({op}): {_format_validation_error(e)}"
+                    ) from None
+                if op == "in":
+                    clauses.append(f"{fname} = ANY({bind(value)}::{col_type}[])")
+                else:
+                    clauses.append(f"{fname} {_FILTER_OPS[op]} {bind(value)}::{col_type}")
+        return " AND ".join(clauses), params
 
 
 def _format_validation_error(e: ValidationError) -> str:

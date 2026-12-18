@@ -138,5 +138,5 @@ bugs are. Each bug fix has its failing test committed first, so the history show
 - A batch that always crashes its worker would be retried each time the recovery check runs.
 - The key is checked after the request body is read, so someone without a key can still send up to the
   size limit. A gateway should sit in front.
-- Migrations are re-runnable SQL files applied on startup. A larger team would want a versioned tool.
+- Migrations are plain SQL files, each applied once on startup. There are no down migrations.
 - Settings are environment variables, listed in [.env.example](.env.example).

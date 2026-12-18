@@ -38,11 +38,23 @@ async def create_pool() -> asyncpg.Pool:
 
 
 async def run_migrations(pool: asyncpg.Pool) -> None:
-    """Apply every migrations/*.sql in order. Files are written to be re-runnable."""
+    """Apply the migrations/*.sql files that have not run yet, in order.
+
+    Applied files are skipped, not repeated: even a no-op CREATE INDEX IF NOT EXISTS
+    locks its table, which can deadlock with running batches when a worker starts."""
     async with pool.acquire() as conn:
         await conn.execute("SELECT pg_advisory_lock($1)", _MIGRATION_LOCK)
         try:
+            await conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations "
+                "(name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+            )
+            applied = {r["name"] for r in await conn.fetch("SELECT name FROM schema_migrations")}
             for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
-                await conn.execute(path.read_text())
+                if path.name in applied:
+                    continue
+                async with conn.transaction():
+                    await conn.execute(path.read_text())
+                    await conn.execute("INSERT INTO schema_migrations (name) VALUES ($1)", path.name)
         finally:
             await conn.execute("SELECT pg_advisory_unlock($1)", _MIGRATION_LOCK)

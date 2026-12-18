@@ -2,6 +2,9 @@
 
 import uuid
 
+import asyncpg
+
+from app.core import engine
 from app.core.actions.bulk_update import BulkUpdateHandler
 from app.worker import reconcile
 from tests.conftest import wait_for_terminal
@@ -124,3 +127,59 @@ async def test_reconciler_recovers_action_whose_enqueue_was_lost(client_for, bul
     await reconcile(pool, bulk_worker.queues)
     stats = await wait_for_terminal(client, str(action_id))
     assert stats["status"] == "completed" and stats["successCount"] == 2
+
+
+async def test_all_true_targets_every_record_of_the_account_only(client_for, bulk_worker, account, pool):
+    acc, ids = account
+    client = await client_for(acc)
+    others = "SELECT count(*) FROM contacts WHERE account_id <> $1 AND age = 99"
+    before = await pool.fetchval(others, acc)
+    r = await client.post(
+        "/bulk-actions", json={"target": {"all": True}, "payload": {"updates": {"age": 99}}}
+    )
+    assert r.status_code == 202, r.text
+    stats = await wait_for_terminal(client, r.json()["id"])
+    assert (stats["total"], stats["successCount"]) == (len(ids), len(ids))
+    assert await pool.fetchval(others, acc) == before
+
+
+async def test_planning_failure_ends_the_action_as_failed(client_for, bulk_worker, account, monkeypatch):
+    acc, ids = account
+    client = await client_for(acc)
+    calls = []
+
+    async def boom(pool, action_id):
+        calls.append(action_id)
+        raise RuntimeError("secret internals")
+
+    monkeypatch.setattr(engine, "plan_action", boom)
+    r = await client.post("/bulk-actions", json={"target": {"ids": ids}, "payload": {"updates": {"age": 73}}})
+    stats = await wait_for_terminal(client, r.json()["id"], max_wait=8)
+    assert stats["status"] == "failed" and len(calls) == 3
+    action = (await client.get(f"/bulk-actions/{r.json()['id']}")).json()
+    assert action["completedAt"] is not None
+    assert "planning failed" in action["error"] and "secret internals" not in action["error"]
+
+
+async def test_deadlock_retries_the_batch_instead_of_failing_entities(
+    client_for, bulk_worker, account, monkeypatch
+):
+    acc, ids = account
+    client = await client_for(acc)
+    real_process, real_apply, attempts = BulkUpdateHandler.process_batch, BulkUpdateHandler._apply, []
+
+    async def count_attempts(self, conn, ctx, items):
+        attempts.append(len(items))
+        return await real_process(self, conn, ctx, items)
+
+    async def deadlock_on_first_attempt(self, conn, ctx, changes):
+        if len(attempts) == 1:
+            raise asyncpg.DeadlockDetectedError("deadlock detected")
+        await real_apply(self, conn, ctx, changes)
+
+    monkeypatch.setattr(BulkUpdateHandler, "process_batch", count_attempts)
+    monkeypatch.setattr(BulkUpdateHandler, "_apply", deadlock_on_first_attempt)
+    r = await client.post("/bulk-actions", json={"target": {"ids": ids}, "payload": {"updates": {"age": 74}}})
+    stats = await wait_for_terminal(client, r.json()["id"])
+    assert (stats["successCount"], stats["failureCount"]) == (len(ids), 0)
+    assert len(attempts) == 2

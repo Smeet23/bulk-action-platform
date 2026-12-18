@@ -103,6 +103,17 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
     return PlanResult(total, math.ceil(total / action["batch_size"]))
 
 
+async def fail_unplanned_action(pool: asyncpg.Pool, action_id: str, reason: str) -> None:
+    """Called when planning has exhausted its retries. Only touches an action that
+    was never planned: once planned, its batches decide how it ends."""
+    await pool.execute(
+        "UPDATE bulk_actions SET status = 'failed', error = $2, completed_at = now(), updated_at = now() "
+        "WHERE id = $1 AND status = 'queued' AND total IS NULL",
+        action_id,
+        reason,
+    )
+
+
 # ----------------------------------------------------------- batch running
 
 

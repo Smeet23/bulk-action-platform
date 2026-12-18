@@ -43,7 +43,16 @@ class BulkWorker:
 
     async def process_plan(self, job: Job, token: str) -> dict[str, Any]:
         action_id = job.data["actionId"]
-        plan = await engine.plan_action(self.pool, action_id)
+        try:
+            plan = await engine.plan_action(self.pool, action_id)
+        except Exception:
+            if job.attemptsMade + 1 >= job.attempts:
+                log.exception("planning %s failed permanently", action_id)
+                await engine.fail_unplanned_action(
+                    self.pool, action_id, f"planning failed after {job.attempts} attempts: internal error"
+                )
+                await self._publish_current(action_id)
+            raise
         if plan is None:
             return {"skipped": True}
         await self.queues.enqueue_batches(action_id, plan.batches)

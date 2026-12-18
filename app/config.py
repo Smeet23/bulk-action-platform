@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     default_batch_size: int = 500
     max_batch_size: int = 5000
     max_ids_per_request: int = 100_000
+    max_batches_per_action: int = 10_000
 
     # Request limits
     max_json_bytes: int = 5_000_000
@@ -28,6 +29,7 @@ class Settings(BaseSettings):
     batch_concurrency: int = 4
     planner_concurrency: int = 2
     batch_attempts: int = 3
+    reconcile_interval_s: int = 60
 
     # Rate limiting: entities processed per account per rolling window
     rate_limit_enabled: bool = True

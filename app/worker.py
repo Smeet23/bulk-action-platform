@@ -22,6 +22,7 @@ from app.queues import BATCH_QUEUE, PLAN_QUEUE, Queues
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("worker")
+_RECONCILE_LOCK = 724_002  # advisory lock key: one reconciler at a time
 
 
 class BulkWorker:
@@ -55,7 +56,7 @@ class BulkWorker:
             raise
         if plan is None:
             return {"skipped": True}
-        await self.queues.enqueue_batches(action_id, plan.batches)
+        await self.queues.enqueue_batches(action_id, range(plan.batches))
         await self._publish_current(action_id)  # queued -> running (total now known)
         log.info("planned action %s: %d items in %d batches", action_id, plan.total, plan.batches)
         return {"total": plan.total, "batches": plan.batches}
@@ -95,18 +96,35 @@ class BulkWorker:
         return {"processed": result.processed}
 
 
-async def reconcile(pool: asyncpg.Pool, queues: Queues) -> None:
-    """Re-enqueue planning for unfinished actions. Safe to run any time: the plan
-    job id is deterministic and planning/batches are idempotent. Covers the gap
-    where an action row was committed but enqueueing failed, or Redis lost data."""
-    rows = await pool.fetch(
-        "SELECT id FROM bulk_actions WHERE status IN ('queued', 'running') "
-        "OR (status = 'cancelled' AND completed_at IS NULL)"
-    )
-    for r in rows:
-        await queues.enqueue_plan(str(r["id"]))
-    if rows:
-        log.info("reconciled %d unfinished actions", len(rows))
+async def reconcile(pool: asyncpg.Pool, queues: Queues, stale_after_s: int = 0) -> None:
+    """Give every unfinished action back the jobs it needs. Postgres decides what is
+    missing; the queue is only asked which jobs are still alive. Covers an enqueue
+    that never happened, lost Redis data, and jobs BullMQ failed on its own (a
+    worker that died twice on the same batch) without our handler running."""
+    async with pool.acquire() as conn:
+        if not await conn.fetchval("SELECT pg_try_advisory_lock($1)", _RECONCILE_LOCK):
+            return  # another worker is on it
+        try:
+            for action in await engine.find_unfinished(conn, stale_after_s):
+                if not action.planned:
+                    await queues.requeue_plan(action.action_id)
+                    continue
+                batches = await engine.unprocessed_batches(conn, action.action_id)
+                if n := await queues.requeue_batches(action.action_id, batches):
+                    log.warning("action %s: requeued %d lost batches", action.action_id, n)
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock($1)", _RECONCILE_LOCK)
+
+
+async def reconcile_forever(pool: asyncpg.Pool, queues: Queues, interval_s: int) -> None:
+    stale_after_s = 0  # on startup look at everything, then only at actions that stopped moving
+    while True:
+        try:
+            await reconcile(pool, queues, stale_after_s)
+        except Exception:
+            log.exception("reconcile failed; next try in %ds", interval_s)
+        stale_after_s = interval_s
+        await asyncio.sleep(interval_s)
 
 
 async def main() -> None:
@@ -118,7 +136,7 @@ async def main() -> None:
     bw = BulkWorker(pool, queues, redis)
     if s.rate_limit_enabled:
         bw.rate_gate = SlidingWindowRateLimiter(redis, s).acquire
-    await reconcile(pool, queues)
+    reconciler = asyncio.create_task(reconcile_forever(pool, queues, s.reconcile_interval_s))
 
     plan_worker = Worker(
         PLAN_QUEUE, bw.process_plan, {"connection": s.redis_url, "concurrency": s.planner_concurrency}
@@ -139,6 +157,8 @@ async def main() -> None:
     await stop.wait()
 
     log.info("shutting down: finishing in-flight jobs")
+    reconciler.cancel()
+    await asyncio.gather(reconciler, return_exceptions=True)
     await asyncio.gather(plan_worker.close(), batch_worker.close())
     await queues.close()
     await redis.aclose()

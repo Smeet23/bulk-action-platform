@@ -48,6 +48,28 @@ async def client(pool):
             yield c
 
 
+@pytest_asyncio.fixture
+async def client_for(client, pool):
+    """client_for(account_id) -> an HTTP client authenticated as that account."""
+    from app.auth import issue_key
+    from app.main import app
+
+    opened = []
+
+    async def _make(account_id):
+        c = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"X-API-Key": await issue_key(pool, account_id)},
+        )
+        opened.append(c)
+        return c
+
+    yield _make
+    for c in opened:
+        await c.aclose()
+
+
 @pytest_asyncio.fixture(scope="session")
 async def bulk_worker(pool):
     """A real BullMQ worker (plan + batch queues) running in-process."""

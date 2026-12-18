@@ -61,12 +61,15 @@ class BulkWorker:
                 rate_gate=self.rate_gate,
                 on_progress=self.on_progress,
             )
-        except Exception as e:
+        except Exception:
             # attemptsMade counts finished attempts; this one is not counted yet.
             if job.attemptsMade + 1 >= job.attempts:
                 log.exception("batch %s/%s failed permanently", action_id, batch_no)
                 await engine.fail_batch(
-                    self.pool, action_id, batch_no, f"batch failed after {job.attempts} attempts: {e}"
+                    self.pool,
+                    action_id,
+                    batch_no,
+                    f"batch failed after {job.attempts} attempts: internal error",
                 )
             raise
         if result.delay_ms > 0:

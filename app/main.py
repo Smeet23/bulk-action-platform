@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.api import bulk_actions, entities, progress
 from app.api.deps import Account
+from app.api.limits import BodySizeLimitMiddleware
 from app.config import get_settings
 from app.core.entities.base import InvalidRequestError
 from app.core.rate_limiter import SlidingWindowRateLimiter
@@ -37,6 +38,7 @@ app = FastAPI(
     description="Queue-backed, entity-agnostic bulk actions for CRM records.",
     lifespan=lifespan,
 )
+app.add_middleware(BodySizeLimitMiddleware)
 # progress router first: its static sub-path must not be shadowed
 app.include_router(progress.router)
 app.include_router(bulk_actions.router)

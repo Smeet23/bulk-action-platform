@@ -150,6 +150,8 @@ async def create_bulk_action_csv(
     id_idx = columns.index("id")
     fields = [(i, c) for i, c in enumerate(columns) if i != id_idx]
 
+    max_rows = get_settings().max_csv_rows
+
     def parse_chunk() -> list[list[str]]:
         return list(islice(reader, CSV_CHUNK))
 
@@ -179,6 +181,8 @@ async def create_bulk_action_csv(
                         {c: cells[i].strip() for i, c in fields if i < len(cells) and cells[i].strip()}
                     )
                     seq += 1
+                if seq > max_rows:
+                    raise InvalidRequestError(f"CSV is limited to {max_rows} rows; split the file")
                 await conn.execute(
                     "INSERT INTO bulk_action_items (action_id, seq, entity_id, data) "
                     "SELECT $1, s, e, d FROM unnest($2::int[], $3::bigint[], $4::jsonb[]) AS u(s, e, d)",

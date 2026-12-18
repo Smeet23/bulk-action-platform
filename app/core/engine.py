@@ -18,6 +18,7 @@ from typing import Any
 
 import asyncpg
 
+from app.config import get_settings
 from app.core.actions.base import BatchContext, Item, Outcome
 from app.core.registry import get_action, get_entity
 from app.db import DbConn, require_row
@@ -75,11 +76,14 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
             total = await conn.fetchval(
                 "SELECT count(*) FROM bulk_action_items WHERE action_id = $1", action_id
             )
+            # A tiny batchSize on a huge action would flood the queue with jobs.
+            batch_size = max(action["batch_size"], math.ceil(total / get_settings().max_batches_per_action))
             await conn.execute(
-                "UPDATE bulk_actions SET total = $2, status = 'running', "
+                "UPDATE bulk_actions SET total = $2, batch_size = $3, status = 'running', "
                 "started_at = coalesce(started_at, now()), updated_at = now() WHERE id = $1",
                 action_id,
                 total,
+                batch_size,
             )
             if total == 0:
                 await conn.execute(
@@ -89,9 +93,9 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
                 )
                 return PlanResult(0, 0)
         else:
-            total = action["total"]
+            total, batch_size = action["total"], action["batch_size"]
 
-    return PlanResult(total, math.ceil(total / action["batch_size"]))
+    return PlanResult(total, math.ceil(total / batch_size))
 
 
 async def fail_unplanned_action(pool: asyncpg.Pool, action_id: str, reason: str) -> None:
@@ -239,3 +243,33 @@ async def _record_outcomes(conn: DbConn, action_id: str, outcomes: list[Outcome]
         )
         row = dict(done) if done else row
     return row
+
+
+# -------------------------------------------------------------- recovery
+
+
+@dataclass
+class Unfinished:
+    action_id: str
+    planned: bool
+
+
+async def find_unfinished(conn: DbConn, stale_after_s: int) -> list[Unfinished]:
+    """Actions that have not ended and have made no progress for a while."""
+    rows = await conn.fetch(
+        "SELECT id, total IS NOT NULL AS planned FROM bulk_actions "
+        "WHERE (status IN ('queued', 'running') OR (status = 'cancelled' AND completed_at IS NULL)) "
+        "AND updated_at <= now() - make_interval(secs => $1) ORDER BY created_at",
+        stale_after_s,
+    )
+    return [Unfinished(str(r["id"]), r["planned"]) for r in rows]
+
+
+async def unprocessed_batches(conn: DbConn, action_id: str) -> list[int]:
+    rows = await conn.fetch(
+        "SELECT DISTINCT i.seq / a.batch_size AS n FROM bulk_action_items i "
+        "JOIN bulk_actions a ON a.id = i.action_id "
+        "WHERE i.action_id = $1 AND i.status IS NULL ORDER BY n",
+        action_id,
+    )
+    return [r["n"] for r in rows]

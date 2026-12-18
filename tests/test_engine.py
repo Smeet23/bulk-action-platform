@@ -1,6 +1,7 @@
 import asyncio
 
 from app.core import engine
+from app.core.actions.base import Outcome
 
 
 async def run_all(pool, action_id):
@@ -144,3 +145,23 @@ async def test_exhausted_batch_marks_failed(pool, account, make_action):
     await engine.fail_batch(pool, aid, 0, "boom")
     a = await action(pool, aid)
     assert a["failure_count"] == 3 and a["status"] == "completed"
+
+
+async def test_batch_cost_does_not_grow_with_the_size_of_the_action(pool, account, make_action):
+    """A fresh action has no planner statistics. Recording a batch must still read
+    only that batch, not every item of the action."""
+    acc, _ = account
+    aid = await make_action(acc, "filter", {}, {"updates": {"age": 64}}, batch_size=50)
+    rows_read = (
+        "SELECT coalesce(seq_tup_read, 0) + coalesce(idx_tup_fetch, 0) "
+        "FROM pg_stat_xact_user_tables WHERE relname = 'bulk_action_items'"
+    )
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "INSERT INTO bulk_action_items (action_id, seq, entity_id) "
+            "SELECT $1, g, g FROM generate_series(0, 49999) g",
+            aid,
+        )
+        before = await conn.fetchval(rows_read)
+        await engine._record_outcomes(conn, aid, [Outcome(n, "success") for n in range(100, 150)])
+        assert await conn.fetchval(rows_read) - before <= 200

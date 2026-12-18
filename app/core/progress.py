@@ -24,6 +24,16 @@ def is_finished(stats: dict[str, Any]) -> bool:
     return stats["status"] in TERMINAL and stats["pending"] in (0, None)
 
 
+_STAGE = {"queued": 0, "running": 1, "cancelled": 2, "failed": 2, "completed": 2}
+
+
+def position(stats: dict[str, Any]) -> tuple[int, int, bool]:
+    """Orders two snapshots of one action. Updates to its row are serialised and
+    neither its stage nor its processed count ever goes back, so a snapshot with a
+    lower position is older, even if it arrived later."""
+    return _STAGE[stats["status"]], stats["processed"], is_finished(stats)
+
+
 async def publish(redis: aioredis.Redis, action_id: str, type_: str, data: dict[str, Any]) -> None:
     await redis.publish(channel(action_id), json.dumps({"type": type_, "data": data}))
 

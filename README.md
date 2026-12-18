@@ -9,7 +9,7 @@ record gets a log entry: success, failed or skipped.
 | | |
 |---|---|
 | [Design decisions](docs/decisions.md) | What was chosen, why, and what it costs |
-| [Optional features](docs/optional-features.md) | Design for de-duplication and scheduling |
+| [Optional features](docs/optional-features.md) | Rate limiting, de-duplication and scheduling |
 | [Postman collection](postman/bulk-action-platform.postman_collection.json) | Every endpoint, in a runnable order |
 | [Contributing](CONTRIBUTING.md) | Workflow, tests, adding an action or entity |
 
@@ -90,6 +90,8 @@ only ever sees its own data.
 
 - **Filters:** `{"status": "lead"}`, `{"id": [1, 2]}`, `{"age": {"gte": 30, "lt": 60}}`. Operators are
   `eq`, `ne`, `gt`, `gte`, `lt`, `lte` and `in`.
+- **Duplicates:** add `"dedupeBy": "email"` when creating to process each email once. Later entries are
+  logged as skipped.
 - **Safe retries:** send an `Idempotency-Key` header when creating. Repeating the request returns the
   original action instead of starting a second one.
 - **Pages:** lists and logs return `nextCursor`; pass it back as `cursor`.

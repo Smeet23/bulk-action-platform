@@ -20,6 +20,7 @@ import asyncpg
 
 from app.config import get_settings
 from app.core.actions.base import BatchContext, Item, Outcome
+from app.core.entities.base import EntityDefinition
 from app.core.registry import get_action, get_entity
 from app.db import DbConn, require_row
 
@@ -73,6 +74,9 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
                     *params,
                 )
             # ids and csv: the request already wrote the items.
+            duplicates = 0
+            if action["dedupe_by"]:
+                duplicates = await _skip_duplicates(conn, action, entity)
             total = await conn.fetchval(
                 "SELECT count(*) FROM bulk_action_items WHERE action_id = $1", action_id
             )
@@ -80,10 +84,12 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
             batch_size = max(action["batch_size"], math.ceil(total / get_settings().max_batches_per_action))
             await conn.execute(
                 "UPDATE bulk_actions SET total = $2, batch_size = $3, status = 'running', "
-                "started_at = coalesce(started_at, now()), updated_at = now() WHERE id = $1",
+                "skipped_count = $4, started_at = coalesce(started_at, now()), updated_at = now() "
+                "WHERE id = $1",
                 action_id,
                 total,
                 batch_size,
+                duplicates,
             )
             if total == 0:
                 await conn.execute(
@@ -96,6 +102,29 @@ async def plan_action(pool: asyncpg.Pool, action_id: str) -> PlanResult | None:
             total, batch_size = action["total"], action["batch_size"]
 
     return PlanResult(total, math.ceil(total / batch_size))
+
+
+async def _skip_duplicates(conn: DbConn, action: asyncpg.Record, entity: EntityDefinition) -> int:
+    """Keep the first item for each value of the dedupe field and mark the rest as
+    skipped. Done here, before any batch exists, because duplicates can land in
+    different batches. The value is the one in the CSV row, or else the record's own.
+    Items without a matching record take no part: they fail later with their own reason."""
+    name = entity.validate_dedupe_by(action["dedupe_by"])
+    result = await conn.execute(
+        f"WITH keyed AS ("  # noqa: S608 (identifiers from the entity registry, values bound)
+        f"  SELECT i.seq, lower(btrim(coalesce(nullif(i.data->>'{name}', ''), t.{name}))) AS key"
+        f"  FROM bulk_action_items i JOIN {entity.table} t ON t.id = i.entity_id AND t.account_id = $2"
+        f"  WHERE i.action_id = $1"
+        f"), ranked AS ("
+        f"  SELECT seq, first_value(seq) OVER (PARTITION BY key ORDER BY seq) AS first_seq"
+        f"  FROM keyed WHERE key <> ''"
+        f") UPDATE bulk_action_items i SET status = 'skipped', processed_at = now(), "
+        f"reason = 'duplicate {name}, first seen at seq ' || r.first_seq "
+        f"FROM ranked r WHERE i.action_id = $1 AND i.seq = r.seq AND r.seq <> r.first_seq",
+        action["id"],
+        action["account_id"],
+    )
+    return int(result.split()[-1])
 
 
 async def fail_unplanned_action(pool: asyncpg.Pool, action_id: str, reason: str) -> None:

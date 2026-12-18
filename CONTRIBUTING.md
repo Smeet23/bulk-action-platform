@@ -91,4 +91,4 @@ New bulk actions and new entities are plug-ins, not engine changes:
 
 A PR that adds an action or entity should not need to touch the planner,
 batch runner, queues or API routes. If it does, that is a design smell worth
-calling out in the PR.
+calling out in the PR. `tests/test_extension_points.py` does both, and can be copied as a start.

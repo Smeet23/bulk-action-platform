@@ -25,4 +25,5 @@ CONTACT = EntityDefinition(
     update_model=ContactUpdate,
     column_types={"id": "bigint", "name": "text", "email": "text", "age": "integer", "status": "text"},
     filterable=frozenset({"id", "name", "email", "age", "status"}),
+    dedupe_fields=frozenset({"email"}),
 )

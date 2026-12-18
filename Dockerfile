@@ -11,4 +11,7 @@ COPY app ./app
 COPY migrations ./migrations
 COPY scripts ./scripts
 
+RUN useradd --system --no-create-home app
+USER app
+
 EXPOSE 8000

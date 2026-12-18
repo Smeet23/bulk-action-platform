@@ -128,6 +128,8 @@ def make_action(pool):
             payload,
             batch_size,
         )
+        if source == "ids":  # as the API does: ids are written as items up front
+            items = [(eid, None) for eid in target["ids"]]
         if items:
             await pool.executemany(
                 "INSERT INTO bulk_action_items (action_id, seq, entity_id, data) VALUES ($1,$2,$3,$4)",

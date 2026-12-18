@@ -1,7 +1,5 @@
 """End to end through real BullMQ: API -> Redis -> worker -> Postgres -> API."""
 
-import uuid
-
 import asyncpg
 
 from app.core import engine
@@ -111,21 +109,14 @@ async def test_failing_batch_retries_then_marks_items_failed(client_for, bulk_wo
     assert not any("downstream exploded" in x["reason"] for x in failed)
 
 
-async def test_reconciler_recovers_action_whose_enqueue_was_lost(client_for, bulk_worker, account, pool):
+async def test_reconciler_recovers_action_whose_enqueue_was_lost(
+    client_for, bulk_worker, account, pool, make_action
+):
     acc, ids = account
-    client = await client_for(acc)
-    action_id = uuid.uuid4()
     # Simulate: row committed, process died before the job reached Redis.
-    await pool.execute(
-        "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, payload, "
-        "status, batch_size) VALUES ($1,$2,'contact','bulk_update','ids',$3,$4,'queued',2)",
-        action_id,
-        acc,
-        {"ids": ids[:2]},
-        {"updates": {"age": 72}},
-    )
+    aid = await make_action(acc, "ids", {"ids": ids[:2]}, {"updates": {"age": 72}}, batch_size=2)
     await reconcile(pool, bulk_worker.queues)
-    stats = await wait_for_terminal(client, str(action_id))
+    stats = await wait_for_terminal(await client_for(acc), aid)
     assert stats["status"] == "completed" and stats["successCount"] == 2
 
 

@@ -5,7 +5,7 @@
 | Rate limit per account (10,000 entities a minute) | Built, see [decisions](decisions.md#4-rate-limit-an-exact-rolling-window) |
 | Live progress over SSE | Built, see [decisions](decisions.md#5-live-progress-pubsub-for-speed-postgres-for-truth) |
 | De-duplication by email | Built, described below |
-| Scheduled actions | Designed below |
+| Scheduled actions | Built, described below |
 
 ## De-duplication by email
 
@@ -48,34 +48,29 @@ planner it is a single transaction over data that is already in Postgres.
 
 **Goal.** Create an action now and have it run at a given time.
 
-**Request.** An optional `scheduledAt` on create: ISO 8601 with a time zone, in the future, and at most
-a fixed time ahead, for example 90 days. The action is stored with a new status, `scheduled`.
+**Request.** An optional `scheduledAt` on create, in JSON or with a CSV: ISO 8601 with a time zone, in the
+future and at most 90 days ahead. For example, 22 November at 11:15 pm in India is
+`"2027-11-22T23:15:00+05:30"`. The action is stored with the status `scheduled`.
 
-**What starts it.** Postgres holds the schedule, and a short loop in the workers starts whatever is due:
+**What starts it.** Postgres holds the schedule. Every two seconds each worker starts what is due:
 
-1. Every few seconds, select due rows with
-   `status = 'scheduled' AND scheduled_at <= now() ... FOR UPDATE SKIP LOCKED`.
-2. Change them to `queued` and commit.
-3. Queue the plan job, which has a fixed id, so queueing twice does nothing.
+1. One statement moves due actions from `scheduled` to `queued`. It uses `FOR UPDATE SKIP LOCKED`, so each
+   action is claimed by one worker.
+2. The plan job is queued. From here it is like any other action.
 
-If a worker dies between steps 2 and 3, the existing reconciler finds a `queued` action without a job and
-queues it. No new recovery code is needed.
+If a worker dies between the two steps, the reconciler finds a `queued` action without a job and queues it.
 
 **Why not a delayed BullMQ job.** It is less code, but the schedule would then live only in Redis. Losing
-Redis would lose every scheduled action, and moving or cancelling one would mean changing two systems in
-step. The delay could still be added later as an optimisation for precise start times.
+Redis would lose every scheduled action, and cancelling one would mean changing two systems in step.
 
-**When targets are chosen.** When the action starts, not when it is created. A filter such as
-`status = lead`, scheduled for Monday, should mean Monday's leads. The API documentation must say so.
+**Behaviour to know.**
 
-**Cancel and reschedule.** The cancel endpoint accepts `scheduled` and closes the action immediately.
-Rescheduling is `PATCH /bulk-actions/{id}` with a new time, allowed only while the status is `scheduled`.
+- A filter is evaluated when the action starts, not when it is created. `status = lead`, scheduled for
+  Monday, means Monday's leads. Ids and CSV rows are fixed at creation.
+- If every worker is down at the start time, the action starts when one is back.
+- Cancelling a `scheduled` action closes it immediately. To move one, cancel it and create it again.
+- The time is checked only for new requests. A retry with the same `Idempotency-Key` still returns its
+  action after the start time has passed.
 
-**Index.** A partial index on `scheduled_at WHERE status = 'scheduled'` keeps the check cheap however many
-finished actions there are.
-
-**Many actions at the same minute.** "9:00" will be popular. Per-account rate limits already stop one
-account from taking over, and different accounts' batches share the queue.
-
-**Tests.** Not started early; started once with several workers; cancelled before its time; due while all
-workers were down; invalid and past times rejected.
+**Cost.** A partial index on `scheduled_at WHERE status = 'scheduled'` keeps the check cheap however many
+finished actions there are. An action can start about two seconds late.

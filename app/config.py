@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     planner_concurrency: int = 2
     batch_attempts: int = 3
     reconcile_interval_s: int = 60
+    schedule_poll_s: int = 2
+    max_schedule_days: int = 90
 
     # Rate limiting: entities processed per account per rolling window
     rate_limit_enabled: bool = True

@@ -116,6 +116,23 @@ async def reconcile(pool: asyncpg.Pool, queues: Queues, stale_after_s: int = 0) 
             await conn.execute("SELECT pg_advisory_unlock($1)", _RECONCILE_LOCK)
 
 
+async def start_due_actions(pool: asyncpg.Pool, queues: Queues) -> None:
+    """If a worker dies between claiming and queueing, the action is 'queued' without
+    a job, which is exactly what reconcile() repairs."""
+    for action_id in await engine.claim_due_actions(pool):
+        await queues.enqueue_plan(action_id)
+        log.info("started scheduled action %s", action_id)
+
+
+async def schedule_forever(pool: asyncpg.Pool, queues: Queues, interval_s: int) -> None:
+    while True:
+        try:
+            await start_due_actions(pool, queues)
+        except Exception:
+            log.exception("starting scheduled actions failed; next try in %ds", interval_s)
+        await asyncio.sleep(interval_s)
+
+
 async def reconcile_forever(pool: asyncpg.Pool, queues: Queues, interval_s: int) -> None:
     stale_after_s = 0  # on startup look at everything, then only at actions that stopped moving
     while True:
@@ -136,7 +153,10 @@ async def main() -> None:
     bw = BulkWorker(pool, queues, redis)
     if s.rate_limit_enabled:
         bw.rate_gate = SlidingWindowRateLimiter(redis, s).acquire
-    reconciler = asyncio.create_task(reconcile_forever(pool, queues, s.reconcile_interval_s))
+    loops = [
+        asyncio.create_task(reconcile_forever(pool, queues, s.reconcile_interval_s)),
+        asyncio.create_task(schedule_forever(pool, queues, s.schedule_poll_s)),
+    ]
 
     plan_worker = Worker(
         PLAN_QUEUE, bw.process_plan, {"connection": s.redis_url, "concurrency": s.planner_concurrency}
@@ -157,8 +177,9 @@ async def main() -> None:
     await stop.wait()
 
     log.info("shutting down: finishing in-flight jobs")
-    reconciler.cancel()
-    await asyncio.gather(reconciler, return_exceptions=True)
+    for task in loops:
+        task.cancel()
+    await asyncio.gather(*loops, return_exceptions=True)
     await asyncio.gather(plan_worker.close(), batch_worker.close())
     await queues.close()
     await redis.aclose()

@@ -279,6 +279,21 @@ async def _record_outcomes(conn: DbConn, action_id: str, outcomes: list[Outcome]
     return row
 
 
+# ------------------------------------------------------------ scheduling
+
+
+async def claim_due_actions(pool: asyncpg.Pool, limit: int = 100) -> list[str]:
+    """Move scheduled actions whose time has come to 'queued'. The row locks make
+    sure that each one is claimed by a single worker."""
+    rows = await pool.fetch(
+        "UPDATE bulk_actions SET status = 'queued', updated_at = now() WHERE id IN ("
+        "  SELECT id FROM bulk_actions WHERE status = 'scheduled' AND scheduled_at <= now() "
+        "  ORDER BY scheduled_at LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id",
+        limit,
+    )
+    return [str(r["id"]) for r in rows]
+
+
 # -------------------------------------------------------------- recovery
 
 

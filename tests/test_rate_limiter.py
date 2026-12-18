@@ -75,21 +75,21 @@ async def test_no_rolling_window_ever_exceeds_limit(redis_client):
         assert in_window <= limit
 
 
-async def test_usage_endpoint(client):
-    r = await client.get("/rate-limits/acc_nobody")
+async def test_usage_endpoint(client_for):
+    r = await (await client_for("acc_nobody")).get("/rate-limits")
     body = r.json()
     assert r.status_code == 200
     assert body["used"] == 0 and body["limit"] == 10_000 and body["enabled"] is True
 
 
-async def test_batch_size_clamped_to_account_limit(client, monkeypatch):
+async def test_batch_size_clamped_to_account_limit(client_for, monkeypatch):
     from app.config import get_settings
 
     monkeypatch.setitem(get_settings().rate_limit_overrides, "acc_tiny", 20)
+    client = await client_for("acc_tiny")
     r = await client.post(
         "/bulk-actions",
         json={
-            "accountId": "acc_tiny",
             "target": {"ids": [1]},
             "payload": {"updates": {"age": 1}},
             "batchSize": 500,
@@ -98,7 +98,7 @@ async def test_batch_size_clamped_to_account_limit(client, monkeypatch):
     assert r.json()["batchSize"] == 20
 
 
-async def test_throttled_account_does_not_block_others(client, bulk_worker, pool, redis_client):
+async def test_throttled_account_does_not_block_others(client_for, bulk_worker, pool, redis_client):
     slow, fast = acct(), acct()
     for a in (slow, fast):
         await pool.execute(
@@ -113,15 +113,16 @@ async def test_throttled_account_does_not_block_others(client, bulk_worker, pool
         rate_limit_jitter_ms=50,
         rate_limit_overrides={fast: 10_000},
     )
+    slow_api, fast_api = await client_for(slow), await client_for(fast)
     bulk_worker.rate_gate = rl.acquire
     try:
         body = {"target": {"filter": {"age": 20}}, "payload": {"updates": {"age": 21}}, "batchSize": 4}
         t0 = time.monotonic()
-        s_id = (await client.post("/bulk-actions", json={"accountId": slow, **body})).json()["id"]
-        f_id = (await client.post("/bulk-actions", json={"accountId": fast, **body})).json()["id"]
-        fast_stats = await wait_for_terminal(client, f_id)
+        s_id = (await slow_api.post("/bulk-actions", json=body)).json()["id"]
+        f_id = (await fast_api.post("/bulk-actions", json=body)).json()["id"]
+        fast_stats = await wait_for_terminal(fast_api, f_id)
         fast_time = time.monotonic() - t0
-        slow_stats = await wait_for_terminal(client, s_id, max_wait=30)
+        slow_stats = await wait_for_terminal(slow_api, s_id, max_wait=30)
         slow_time = time.monotonic() - t0
     finally:
         bulk_worker.rate_gate = None

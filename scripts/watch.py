@@ -1,6 +1,6 @@
 """Live terminal progress bar for a bulk action, fed by the SSE endpoint.
 
-  python -m scripts.watch <action_id> [--url http://localhost:8000] [--log]
+  API_KEY=bap_... python -m scripts.watch <action_id> [--url http://localhost:8000] [--log]
 
 --log prints one timestamped line per event instead of redrawing the bar
 (useful to see that events really arrive incrementally).
@@ -8,6 +8,7 @@
 
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -30,13 +31,16 @@ def main() -> None:
     ap.add_argument("action_id")
     ap.add_argument("--url", default="http://localhost:8000")
     ap.add_argument("--log", action="store_true")
+    ap.add_argument("--key", default=os.environ.get("API_KEY"), help="API key (default: $API_KEY)")
     a = ap.parse_args()
+    if not a.key:
+        ap.error("an API key is required: set API_KEY or pass --key")
 
     t0 = time.monotonic()
     event = None
     url = f"{a.url}/bulk-actions/{a.action_id}/progress"
     # No read timeout: the stream is long-lived; the server sends heartbeats.
-    with httpx.stream("GET", url, timeout=httpx.Timeout(10.0, read=None)) as r:
+    with httpx.stream("GET", url, headers={"X-API-Key": a.key}, timeout=httpx.Timeout(10.0, read=None)) as r:
         r.raise_for_status()
         for line in r.iter_lines():
             if line.startswith("event: "):

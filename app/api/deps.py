@@ -1,11 +1,15 @@
 import base64
 import json
-from typing import Any
+from typing import Annotated, Any
 
 import asyncpg
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import APIKeyHeader
 
+from app.auth import account_for_key
 from app.queues import Queues
+
+_api_key = APIKeyHeader(name="X-API-Key", auto_error=False, description="Identifies the account")
 
 
 def get_pool(request: Request) -> asyncpg.Pool:
@@ -14,6 +18,23 @@ def get_pool(request: Request) -> asyncpg.Pool:
 
 def get_queues(request: Request) -> Queues:
     return request.app.state.queues
+
+
+async def current_account(
+    pool: Annotated[asyncpg.Pool, Depends(get_pool)], key: Annotated[str | None, Depends(_api_key)]
+) -> str:
+    """The account the caller acts for. This is the only source of account ids
+    in the API: one sent in a request is never trusted."""
+    account = await account_for_key(pool, key) if key else None
+    if account is None:
+        raise HTTPException(
+            status_code=401, detail="missing or invalid API key", headers={"WWW-Authenticate": "ApiKey"}
+        )
+    return account
+
+
+Pool = Annotated[asyncpg.Pool, Depends(get_pool)]
+Account = Annotated[str, Depends(current_account)]
 
 
 def encode_cursor(value: Any) -> str:

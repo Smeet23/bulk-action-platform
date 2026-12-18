@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.api import bulk_actions, entities, progress
+from app.api.deps import Account
 from app.config import get_settings
 from app.core.entities.base import InvalidRequestError
 from app.core.rate_limiter import SlidingWindowRateLimiter
@@ -53,7 +54,7 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/rate-limits/{account_id}", tags=["meta"], summary="Account usage in the current rolling window")
-async def rate_limit_usage(account_id: str) -> dict[str, Any]:
-    usage = await app.state.limiter.usage(account_id)
+@app.get("/rate-limits", tags=["meta"], summary="Your usage in the current rolling window")
+async def rate_limit_usage(account: Account) -> dict[str, Any]:
+    usage = await app.state.limiter.usage(account)
     return {**usage, "enabled": get_settings().rate_limit_enabled}

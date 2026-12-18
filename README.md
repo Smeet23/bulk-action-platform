@@ -92,6 +92,8 @@ only ever sees its own data.
   `eq`, `ne`, `gt`, `gte`, `lt`, `lte` and `in`.
 - **Duplicates:** add `"dedupeBy": "email"` when creating to process each email once. Later entries are
   logged as skipped.
+- **Scheduling:** add `"scheduledAt": "2027-11-22T23:15:00+05:30"` to start later. It can be cancelled until
+  then.
 - **Safe retries:** send an `Idempotency-Key` header when creating. Repeating the request returns the
   original action instead of starting a second one.
 - **Pages:** lists and logs return `nextCursor`; pass it back as `cursor`.

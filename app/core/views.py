@@ -54,6 +54,7 @@ def action_view(row: dict[str, Any]) -> dict[str, Any]:
         "batchSize": row["batch_size"],
         "error": row["error"],
         "createdAt": _iso(row["created_at"]),
+        "scheduledAt": _iso(row["scheduled_at"]),
         "startedAt": _iso(row["started_at"]),
         "completedAt": _iso(row["completed_at"]),
         "stats": stats_view(row),

@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from itertools import islice
 from typing import Annotated, Any, BinaryIO, Literal
 
@@ -22,7 +23,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from app.api.deps import (
     Account,
@@ -55,7 +56,7 @@ IdempotencyKey = Annotated[
     ),
 ]
 
-ACTION_STATUSES = {"queued", "running", "completed", "failed", "cancelled"}
+ACTION_STATUSES = {"scheduled", "queued", "running", "completed", "failed", "cancelled"}
 ITEM_STATUSES = {"success", "failed", "skipped"}
 CSV_CHUNK = 5000
 
@@ -95,6 +96,7 @@ class CreateBulkAction(BaseModel):
     payload: dict[str, Any]
     batchSize: int | None = Field(default=None, ge=1)
     dedupeBy: str | None = Field(default=None, description="Skip repeated values of this field, e.g. email")
+    scheduledAt: AwareDatetime | None = Field(default=None, description="Start later; needs a time zone")
 
 
 def _parse_csv_id(raw: str) -> int | None:
@@ -112,6 +114,12 @@ def _batch_size(requested: int | None, account_id: str) -> int:
         # A batch bigger than the account's whole window could never be admitted.
         size = min(size, s.rate_limit_for(account_id))
     return size
+
+
+def _check_start_time(when: datetime) -> None:
+    now, days = datetime.now(UTC), get_settings().max_schedule_days
+    if not now < when <= now + timedelta(days=days):
+        raise InvalidRequestError(f"scheduledAt must be in the future and at most {days} days ahead")
 
 
 def _sha256(file: BinaryIO) -> "hashlib._Hash":
@@ -175,6 +183,7 @@ async def _insert_action(
     payload: dict[str, Any],
     batch_size: int,
     dedupe_by: str | None,
+    scheduled_at: datetime | None,
     key: str | None,
     request_hash: str | None,
 ) -> tuple[dict[str, Any], bool]:
@@ -182,8 +191,8 @@ async def _insert_action(
     A concurrent request with the same key waits here until the first commits."""
     row = await conn.fetchrow(
         "INSERT INTO bulk_actions (id, account_id, entity_type, action_type, source, target, "
-        "payload, status, batch_size, dedupe_by, idempotency_key, request_hash) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10,$11) "
+        "payload, status, batch_size, dedupe_by, scheduled_at, idempotency_key, request_hash) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) "
         "ON CONFLICT (account_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING "
         "RETURNING *",
         uuid.uuid4(),
@@ -193,12 +202,18 @@ async def _insert_action(
         source,
         target,
         payload,
+        "scheduled" if scheduled_at else "queued",
         batch_size,
         dedupe_by,
+        scheduled_at,
         key,
         request_hash,
     )
     if row is not None:
+        # Checked only now: a retry may arrive after the start time and must still
+        # find its action. Raising rolls the insert back.
+        if scheduled_at is not None:
+            _check_start_time(scheduled_at)
         return dict(row), True
     existing = require_row(
         await conn.fetchrow(
@@ -263,7 +278,7 @@ async def create_bulk_action(
     else:
         source, target = "ids", {"idCount": len(body.target.ids or [])}
 
-    request = json.dumps(body.model_dump(), sort_keys=True).encode()
+    request = json.dumps(body.model_dump(mode="json"), sort_keys=True).encode()
     async with pool.acquire() as conn, conn.transaction():
         row, created = await _insert_action(
             conn,
@@ -275,6 +290,7 @@ async def create_bulk_action(
             payload=payload,
             batch_size=_batch_size(body.batchSize, account),
             dedupe_by=dedupe_by,
+            scheduled_at=body.scheduledAt,
             key=idempotency_key,
             request_hash=hashlib.sha256(request).hexdigest() if idempotency_key else None,
         )
@@ -301,6 +317,7 @@ async def create_bulk_action_csv(
     actionType: Annotated[str, Form()] = "bulk_update",
     batchSize: Annotated[int | None, Form(ge=1)] = None,
     dedupeBy: Annotated[str | None, Form(description="Skip repeated values, e.g. email")] = None,
+    scheduledAt: Annotated[AwareDatetime | None, Form(description="Start later; needs a time zone")] = None,
     idempotency_key: IdempotencyKey = None,
 ) -> dict[str, Any]:
     entity = get_entity(entityType)
@@ -312,7 +329,9 @@ async def create_bulk_action_csv(
     request_hash = None
     if idempotency_key:
         digest = await run_in_threadpool(_sha256, file.file)
-        digest.update(json.dumps(["csv", entityType, actionType, batchSize, dedupeBy]).encode())
+        digest.update(
+            json.dumps(["csv", entityType, actionType, batchSize, dedupeBy, str(scheduledAt)]).encode()
+        )
         request_hash = digest.hexdigest()
         await file.seek(0)
 
@@ -342,6 +361,7 @@ async def create_bulk_action_csv(
             payload={},
             batch_size=_batch_size(batchSize, account),
             dedupe_by=dedupe_by,
+            scheduled_at=scheduledAt,
             key=idempotency_key,
             request_hash=request_hash,
         )
@@ -449,7 +469,7 @@ async def get_bulk_action_logs(
 # ------------------------------------------------------------------ cancel
 
 
-@router.post("/{action_id}/cancel", summary="Cancel a queued or running bulk action")
+@router.post("/{action_id}/cancel", summary="Cancel a bulk action that has not finished")
 async def cancel_bulk_action(
     action_id: uuid.UUID, account: Account, pool: Pool, request: Request
 ) -> dict[str, Any]:
@@ -461,7 +481,7 @@ async def cancel_bulk_action(
         )
         if row is None:
             raise HTTPException(status_code=404, detail="bulk action not found")
-        if row["status"] not in ("queued", "running"):
+        if row["status"] not in ("scheduled", "queued", "running"):
             raise HTTPException(status_code=409, detail=f"cannot cancel a {row['status']} action")
         # Not planned yet: nothing will ever settle, so close it out now.
         finished = "now()" if row["total"] is None else "NULL"

@@ -24,7 +24,7 @@ def is_finished(stats: dict[str, Any]) -> bool:
     return stats["status"] in TERMINAL and stats["pending"] in (0, None)
 
 
-_STAGE = {"queued": 0, "running": 1, "cancelled": 2, "failed": 2, "completed": 2}
+_STAGE = {"scheduled": 0, "queued": 1, "running": 2, "cancelled": 3, "failed": 3, "completed": 3}
 
 
 def position(stats: dict[str, Any]) -> tuple[int, int, bool]:

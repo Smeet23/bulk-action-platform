@@ -121,11 +121,11 @@ async def test_throttled_account_does_not_block_others(client_for, bulk_worker, 
         s_id = (await slow_api.post("/bulk-actions", json=body)).json()["id"]
         f_id = (await fast_api.post("/bulk-actions", json=body)).json()["id"]
         fast_stats = await wait_for_terminal(fast_api, f_id)
-        fast_time = time.monotonic() - t0
+        slow_when_fast_done = (await slow_api.get(f"/bulk-actions/{s_id}/stats")).json()
         slow_stats = await wait_for_terminal(slow_api, s_id, max_wait=30)
         slow_time = time.monotonic() - t0
     finally:
         bulk_worker.rate_gate = None
     assert fast_stats["successCount"] == 12 and slow_stats["successCount"] == 12
-    assert fast_time < 1.5  # not stuck behind the throttled account
+    assert slow_when_fast_done["pending"] != 0  # the fast account did not wait for the slow one
     assert slow_time >= 2.0  # 12 entities at 4/sec: at least 3 windows

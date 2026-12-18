@@ -1,5 +1,7 @@
 """End to end through real BullMQ: API -> Redis -> worker -> Postgres -> API."""
 
+import asyncio
+
 import asyncpg
 
 from app.core import engine
@@ -64,6 +66,8 @@ async def test_rate_limited_batch_waits_then_completes(client_for, bulk_worker, 
     calls = []
 
     async def gate(account_id, n):
+        if account_id != acc:
+            return 0
         calls.append(n)
         return 300 if len(calls) == 1 else 0  # deny once, then allow
 
@@ -89,7 +93,8 @@ async def test_failing_batch_retries_then_marks_items_failed(client_for, bulk_wo
     attempts = []
 
     async def boom(self, conn, ctx, items):
-        attempts.append(len(items))
+        if ctx.account_id == acc:
+            attempts.append(len(items))
         raise RuntimeError("downstream exploded")
 
     monkeypatch.setattr(BulkUpdateHandler, "process_batch", boom)
@@ -146,7 +151,7 @@ async def test_planning_failure_ends_the_action_as_failed(client_for, bulk_worke
     monkeypatch.setattr(engine, "plan_action", boom)
     r = await client.post("/bulk-actions", json={"target": {"ids": ids}, "payload": {"updates": {"age": 73}}})
     stats = await wait_for_terminal(client, r.json()["id"], max_wait=8)
-    assert stats["status"] == "failed" and len(calls) == 3
+    assert stats["status"] == "failed" and calls.count(r.json()["id"]) == 3
     action = (await client.get(f"/bulk-actions/{r.json()['id']}")).json()
     assert action["completedAt"] is not None
     assert "planning failed" in action["error"] and "secret internals" not in action["error"]
@@ -160,7 +165,8 @@ async def test_deadlock_retries_the_batch_instead_of_failing_entities(
     real_process, real_apply, attempts = BulkUpdateHandler.process_batch, BulkUpdateHandler._apply, []
 
     async def count_attempts(self, conn, ctx, items):
-        attempts.append(len(items))
+        if ctx.account_id == acc:
+            attempts.append(len(items))
         return await real_process(self, conn, ctx, items)
 
     async def deadlock_on_first_attempt(self, conn, ctx, changes):
@@ -174,3 +180,59 @@ async def test_deadlock_retries_the_batch_instead_of_failing_entities(
     stats = await wait_for_terminal(client, r.json()["id"])
     assert (stats["successCount"], stats["failureCount"]) == (len(ids), 0)
     assert len(attempts) == 2
+
+
+async def test_cancel_while_running_keeps_finished_work_and_skips_the_rest(
+    client_for, bulk_worker, account, pool, monkeypatch
+):
+    acc, ids = account
+    client = await client_for(acc)
+    in_flight, release = asyncio.Event(), asyncio.Event()
+    real = BulkUpdateHandler.process_batch
+
+    async def hold(self, conn, ctx, items):
+        if ctx.account_id == acc:
+            in_flight.set()
+            await release.wait()
+        return await real(self, conn, ctx, items)
+
+    async def one_at_a_time(account_id, n):
+        return 100 if account_id == acc and in_flight.is_set() and not release.is_set() else 0
+
+    monkeypatch.setattr(BulkUpdateHandler, "process_batch", hold)
+    monkeypatch.setattr(bulk_worker, "rate_gate", one_at_a_time)
+    r = await client.post(
+        "/bulk-actions",
+        json={"target": {"ids": ids}, "payload": {"updates": {"age": 75}}, "batchSize": 2},
+    )
+    action_id = r.json()["id"]
+    await asyncio.wait_for(in_flight.wait(), 5)
+    cancel = asyncio.create_task(client.post(f"/bulk-actions/{action_id}/cancel"))
+    await asyncio.sleep(0.1)
+    release.set()
+    assert (await cancel).status_code == 200
+    stats = await wait_for_terminal(client, action_id)
+    assert stats["status"] == "cancelled" and stats["pending"] == 0
+    assert stats["successCount"] >= 2  # the batch in flight was not thrown away
+    assert stats["successCount"] + stats["skippedCount"] == len(ids)
+    # The log matches what really happened to the contacts.
+    changed = await pool.fetchval("SELECT count(*) FROM contacts WHERE account_id = $1 AND age = 75", acc)
+    assert changed == stats["successCount"]
+
+
+async def test_overlapping_actions_in_opposite_order_both_finish(client_for, bulk_worker, account, pool):
+    acc, ids = account
+    client = await client_for(acc)
+
+    async def start(order, age):
+        r = await client.post(
+            "/bulk-actions", json={"target": {"ids": order}, "payload": {"updates": {"age": age}}}
+        )
+        return r.json()["id"]
+
+    actions = await asyncio.gather(*[start(ids if n % 2 else ids[::-1], 100 + n) for n in range(8)])
+    for action_id in actions:
+        stats = await wait_for_terminal(client, action_id)
+        assert (stats["status"], stats["successCount"]) == ("completed", len(ids))
+    # Whichever ran last won for every contact: no mix of two actions.
+    assert len(await pool.fetch("SELECT DISTINCT age FROM contacts WHERE account_id = $1", acc)) == 1

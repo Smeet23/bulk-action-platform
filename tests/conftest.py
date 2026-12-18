@@ -80,6 +80,7 @@ async def bulk_worker(pool):
 
     queues = Queues()
     redis = aioredis.from_url(TEST_REDIS_URL, decode_responses=True)
+    await redis.flushdb()  # drop jobs left by API tests that ran without a worker
     bw = BulkWorker(pool, queues, redis)
     opts = {"connection": TEST_REDIS_URL, "concurrency": 4}
     workers = [Worker(PLAN_QUEUE, bw.process_plan, opts), Worker(BATCH_QUEUE, bw.process_batch, opts)]
